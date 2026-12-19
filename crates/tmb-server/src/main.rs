@@ -8,8 +8,9 @@ use tracing_subscriber::EnvFilter;
 #[derive(Parser, Debug)]
 #[command(about = "Prometheus remote-write server over S3 `.tmb` blocks")]
 struct Args {
-    /// HTTP listen address.
-    #[arg(long, default_value = "127.0.0.1:9099")]
+    /// HTTP listen address. Defaults to `0.0.0.0:$PORT` when `PORT` is set (Railway), else
+    /// `127.0.0.1:9099`.
+    #[arg(long, env = "TMB_LISTEN", default_value = "")]
     listen: String,
     /// S3 endpoint (e.g. http://127.0.0.1:7070).
     #[arg(long, default_value = "http://127.0.0.1:7070")]
@@ -56,6 +57,12 @@ struct Args {
     /// How long a catalog listing may be served from memory; `0` reads S3 on every query.
     #[arg(long, default_value_t = 1000)]
     catalog_cache_ms: u64,
+    /// Bearer token required on read endpoints. Unset leaves them open.
+    #[arg(long, env = "TMB_READ_TOKEN")]
+    read_token: Option<String>,
+    /// Bearer token required on write endpoints. Unset leaves them open.
+    #[arg(long, env = "TMB_WRITE_TOKEN")]
+    write_token: Option<String>,
 }
 
 impl From<Args> for Config {
@@ -75,13 +82,21 @@ impl From<Args> for Config {
             compact_interval_s: a.compact_interval_s,
             s3_profile: a.s3_profile,
             catalog_cache_ms: a.catalog_cache_ms,
+            read_token: a.read_token,
+            write_token: a.write_token,
         }
     }
 }
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let args = Args::parse();
+    let mut args = Args::parse();
+    if args.listen.is_empty() {
+        args.listen = match std::env::var("PORT") {
+            Ok(port) => format!("0.0.0.0:{port}"),
+            Err(_) => "127.0.0.1:9099".into(),
+        };
+    }
     // Quiet unless RUST_LOG asks for more: `RUST_LOG=tmb_server=info` prints one line per flush,
     // compaction, WAL commit and request span (`=debug` adds every single S3 request).
     tracing_subscriber::fmt()

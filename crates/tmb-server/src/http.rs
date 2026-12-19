@@ -8,6 +8,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use axum::body::Bytes;
 use axum::extract::State;
 use axum::http::{header, HeaderMap, HeaderName, HeaderValue, StatusCode, Uri};
+use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::Router;
@@ -31,7 +32,44 @@ pub fn router(server: Arc<Server>) -> Router {
         .route("/-/stats", get(stats))
         .route("/-/queries", get(queries))
         .route("/-/queries/reset", post(queries_reset))
+        .layer(axum::middleware::from_fn_with_state(server.clone(), auth))
         .with_state(server)
+}
+
+/// Bearer-token auth. Read endpoints check `read_token`, write endpoints check `write_token`,
+/// admin endpoints (`/-/…`) check either. When the corresponding token is `None` the endpoint
+/// is open. Health/readiness is always open so Railway can probe it.
+async fn auth(
+    State(server): State<Arc<Server>>,
+    request: axum::extract::Request,
+    next: Next,
+) -> Response {
+    let path = request.uri().path();
+    if path == "/-/ready" {
+        return next.run(request).await;
+    }
+    let is_write = path == "/api/v1/write" || path == "/v1/metrics";
+    let is_admin = path.starts_with("/-/");
+    let required = if is_write {
+        server.cfg.write_token.as_deref()
+    } else if is_admin {
+        server.cfg.read_token.as_deref().or(server.cfg.write_token.as_deref())
+    } else {
+        server.cfg.read_token.as_deref()
+    };
+    if let Some(token) = required {
+        let ok = request
+            .headers()
+            .get(header::AUTHORIZATION)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.strip_prefix("Bearer "))
+            .map(|t| t == token)
+            .unwrap_or(false);
+        if !ok {
+            return (StatusCode::UNAUTHORIZED, "unauthorized\n").into_response();
+        }
+    }
+    next.run(request).await
 }
 
 /// `400` for anything the client sent wrong, `500` for our own failures.

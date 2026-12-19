@@ -59,6 +59,12 @@ pub struct Config {
     pub s3_profile: S3Profile,
     /// How long a catalog listing may be served from memory; `0` reads S3 on every query.
     pub catalog_cache_ms: u64,
+    /// Bearer token required on read endpoints (`/api/v1/read`, `/api/v1/query`,
+    /// `/api/v1/query_range`). `None` leaves them open.
+    pub read_token: Option<String>,
+    /// Bearer token required on write endpoints (`/api/v1/write`, `/v1/metrics`).
+    /// `None` leaves them open.
+    pub write_token: Option<String>,
 }
 
 impl Default for Config {
@@ -78,6 +84,8 @@ impl Default for Config {
             compact_interval_s: 60,
             s3_profile: S3Profile::Local,
             catalog_cache_ms: 1000,
+            read_token: None,
+            write_token: None,
         }
     }
 }

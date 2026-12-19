@@ -7,3 +7,4 @@ prom-compliance/bin
 /bin
 /.scratch
 *.vortex
+__pycache__/

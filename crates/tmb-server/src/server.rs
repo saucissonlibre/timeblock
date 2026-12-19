@@ -981,18 +981,25 @@ fn is_missing_object(e: &Error) -> bool {
 
 /// The S3 (or S3-compatible) store, with the CAS preconditions the WAL and catalog depend on.
 pub fn s3_store(endpoint: &str, bucket: &str, access_key: &str, secret_key: &str) -> Result<Arc<dyn ObjectStore>> {
-    let s3 = AmazonS3Builder::new()
+    let region = std::env::var("TMB_S3_REGION").unwrap_or_else(|_| "us-east-1".into());
+    let virtual_host = std::env::var("TMB_S3_VIRTUAL_HOST").map(|v| v == "true" || v == "1").unwrap_or(false);
+    let skip_conditional_put =
+        std::env::var("TMB_S3_SKIP_CONDITIONAL_PUT").map(|v| v == "true" || v == "1").unwrap_or(false);
+    let mut builder = AmazonS3Builder::new()
         .with_endpoint(endpoint)
         .with_bucket_name(bucket)
-        .with_region("us-east-1")
+        .with_region(&region)
         .with_access_key_id(access_key)
         .with_secret_access_key(secret_key)
         .with_allow_http(true)
-        // versitygw/MinIO honour both: `If-None-Match: *` for PutMode::Create and
-        // `If-Match: <etag>` (412 on mismatch) for PutMode::Update.
-        .with_conditional_put(S3ConditionalPut::ETagMatch)
-        .build()
-        .map_err(|e| Error::Tmb(tmb_core::TmbError::ObjectStore(e)))?;
+        .with_virtual_hosted_style_request(virtual_host);
+    // versitygw/MinIO honour both: `If-None-Match: *` for PutMode::Create and
+    // `If-Match: <etag>` (412 on mismatch) for PutMode::Update. Some S3-compatible
+    // stores (e.g. Railway buckets) reject conditional headers; opt out via env.
+    if !skip_conditional_put {
+        builder = builder.with_conditional_put(S3ConditionalPut::ETagMatch);
+    }
+    let s3 = builder.build().map_err(|e| Error::Tmb(tmb_core::TmbError::ObjectStore(e)))?;
     Ok(Arc::new(s3))
 }
 

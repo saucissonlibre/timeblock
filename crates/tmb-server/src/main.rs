@@ -13,9 +13,9 @@ struct Args {
     #[arg(long, env = "TMB_LISTEN", default_value = "")]
     listen: String,
     /// S3 endpoint (e.g. http://127.0.0.1:7070).
-    #[arg(long, default_value = "http://127.0.0.1:7070")]
+    #[arg(long, env = "TMB_S3_ENDPOINT", default_value = "http://127.0.0.1:7070")]
     endpoint: String,
-    #[arg(long, default_value = "tmb-bench")]
+    #[arg(long, env = "TMB_S3_BUCKET", default_value = "tmb-bench")]
     bucket: String,
     /// S3 access key (default matches `scripts/local-s3.sh`).
     #[arg(long, env = "AWS_ACCESS_KEY_ID", default_value = "tmbadmin")]

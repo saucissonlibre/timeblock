@@ -45,11 +45,15 @@ struct Args {
     /// ... or as soon as it holds this many samples.
     #[arg(long, default_value_t = 250_000)]
     flush_max_samples: usize,
-    /// Blocks per compaction, at each level (L0→L1, then L1→L2).
+    /// Blocks merged per compaction at each level.
     #[arg(long, default_value_t = 4)]
     compact_fanin: usize,
     #[arg(long, default_value_t = 60)]
     compact_interval_s: u64,
+    /// Number of block levels (L0..L{n-1}). The top level is never compacted.
+    /// Default 3 = L0→L1→L2. Set to 4 for L0→L1→L2→L3, etc.
+    #[arg(long, default_value_t = 3)]
+    compact_levels: u8,
     /// Simulated S3 latency: `local` (raw loopback), `zonal` (3 ms + 250 MiB/s) or `regional`
     /// (25 ms + 100 MiB/s).
     #[arg(long, default_value = "local")]
@@ -80,6 +84,7 @@ impl From<Args> for Config {
             flush_max_samples: a.flush_max_samples,
             compact_fanin: a.compact_fanin,
             compact_interval_s: a.compact_interval_s,
+            compact_levels: a.compact_levels,
             s3_profile: a.s3_profile,
             catalog_cache_ms: a.catalog_cache_ms,
             read_token: a.read_token,

@@ -55,6 +55,9 @@ pub struct Config {
     pub flush_max_samples: usize,
     pub compact_fanin: usize,
     pub compact_interval_s: u64,
+    /// Number of block levels (L0..L{compact_levels-1}). The top level is never compacted.
+    /// Default 3 = L0→L1→L2. Set to 4 for L0→L1→L2→L3, etc.
+    pub compact_levels: u8,
     /// Simulated latency of the bucket underneath, so the server can be benchmarked like real S3.
     pub s3_profile: S3Profile,
     /// How long a catalog listing may be served from memory; `0` reads S3 on every query.
@@ -82,6 +85,7 @@ impl Default for Config {
             flush_max_samples: 250_000,
             compact_fanin: 4,
             compact_interval_s: 60,
+            compact_levels: 3,
             s3_profile: S3Profile::Local,
             catalog_cache_ms: 1000,
             read_token: None,
@@ -91,7 +95,7 @@ impl Default for Config {
 }
 
 /// Counters for `GET /-/stats` and `GET /metrics`.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct Stats {
     pub write_requests: AtomicU64,
     pub samples_written: AtomicU64,
@@ -101,10 +105,32 @@ pub struct Stats {
     pub query_requests: AtomicU64,
     pub query_errors: AtomicU64,
     pub auth_failures: AtomicU64,
-    pub blocks_written_l0: AtomicU64,
-    pub blocks_written_l1: AtomicU64,
-    pub blocks_written_l2: AtomicU64,
+    /// Blocks written per level, indexed by level (0 = L0, 1 = L1, ...).
+    pub blocks_written: Vec<AtomicU64>,
     pub samples_flushed: AtomicU64,
+}
+
+impl Stats {
+    pub fn new(levels: u8) -> Self {
+        Self {
+            write_requests: AtomicU64::new(0),
+            samples_written: AtomicU64::new(0),
+            read_requests: AtomicU64::new(0),
+            flushes: AtomicU64::new(0),
+            compactions: AtomicU64::new(0),
+            query_requests: AtomicU64::new(0),
+            query_errors: AtomicU64::new(0),
+            auth_failures: AtomicU64::new(0),
+            blocks_written: (0..levels).map(|_| AtomicU64::new(0)).collect(),
+            samples_flushed: AtomicU64::new(0),
+        }
+    }
+}
+
+impl Default for Stats {
+    fn default() -> Self {
+        Self::new(3)
+    }
 }
 
 /// One shard's in-memory buffers: the samples its own WAL has committed but no flush has sealed.
@@ -238,6 +264,7 @@ impl Server {
                 shards.len()
             );
         }
+        let compact_levels = cfg.compact_levels;
         Ok(Arc::new(Self {
             cfg,
             store,
@@ -248,7 +275,7 @@ impl Server {
             next_id: AtomicU64::new(next_id),
             readers: Mutex::new(ReaderCache::new()),
             scanning: tokio::sync::RwLock::new(()),
-            stats: Stats::default(),
+            stats: Stats::new(compact_levels),
             queries: QueryLog::new(QUERY_LOG_CAPACITY),
         }))
     }
@@ -416,7 +443,7 @@ impl Server {
             st.flushing = None;
         }
         self.stats.flushes.fetch_add(1, Ordering::Relaxed);
-        self.stats.blocks_written_l0.fetch_add(1, Ordering::Relaxed);
+        self.stats.blocks_written[0].fetch_add(1, Ordering::Relaxed);
         self.stats.samples_flushed.fetch_add(entry.num_samples, Ordering::Relaxed);
         // The block is live, so the samples are durable: a cursor/GC failure only leaves fragments
         // that the next flush prunes.
@@ -446,15 +473,16 @@ impl Server {
 
     // ---- compaction -------------------------------------------------------------------------
 
-    /// Compact every level that has at least `min_fanin` blocks: L0→L1, then L1→L2.
+    /// Compact every level that has at least `min_fanin` blocks, from L0 up to the second-highest
+    /// level. The top level (`compact_levels - 1`) is never compacted.
     ///
-    /// The manual `POST /-/compact` passes `2`, so one call drains both levels of what the periodic
+    /// The manual `POST /-/compact` passes `2`, so one call drains all levels of what the periodic
     /// loop left behind; the background loop uses `--compact-fanin`. One call compacts at most one
     /// group per level, so a level with many blocks catches up one group at a time.
     pub async fn compact(&self, min_fanin: usize) -> Result<Vec<BlockEntry>> {
         let mut written = Vec::new();
-        // L0→L1 frees L0 blocks, L1→L2 then has the L1 blocks that run just produced.
-        for level in [0u8, 1] {
+        // Bottom-up: L0→L1 frees L0 blocks, then L1→L2 can use the L1 blocks just produced, etc.
+        for level in 0..self.cfg.compact_levels.saturating_sub(1) {
             if let Some(entry) = self.compact_level(level, min_fanin.max(2)).await? {
                 written.push(entry);
             }
@@ -516,11 +544,10 @@ impl Server {
             let _ = self.store.delete(&Path::from(block.path.clone())).await;
         }
         self.stats.compactions.fetch_add(1, Ordering::Relaxed);
-        match level {
-            1 => self.stats.blocks_written_l1.fetch_add(1, Ordering::Relaxed),
-            2 => self.stats.blocks_written_l2.fetch_add(1, Ordering::Relaxed),
-            _ => 0,
-        };
+        let out_level = (level + 1) as usize;
+        if out_level < self.stats.blocks_written.len() {
+            self.stats.blocks_written[out_level].fetch_add(1, Ordering::Relaxed);
+        }
         tracing::info!(level, blocks = ids.len(), samples = entry.num_samples, "compacted");
         Ok(Some(entry))
     }
@@ -850,9 +877,9 @@ impl Server {
                 "id": b.id, "level": b.level, "num_series": b.num_series,
                 "num_samples": b.num_samples, "metrics": b.metrics.len(),
             })).collect::<Vec<_>>(),
-            "l0_blocks": blocks.iter().filter(|b| b.level == 0).count(),
-            "l1_blocks": blocks.iter().filter(|b| b.level == 1).count(),
-            "l2_blocks": blocks.iter().filter(|b| b.level == 2).count(),
+            "blocks_by_level": (0..self.cfg.compact_levels).map(|l| {
+                blocks.iter().filter(|b| b.level == l).count()
+            }).collect::<Vec<_>>(),
             "wal_shards": self.shards.len(),
             "wal": {
                 // `next_seq` sums across shards (each starts at 1), `fragments_written` is the
@@ -901,9 +928,9 @@ impl Server {
         out.push_str(&format!("tmb_samples_flushed_total {}\n", self.stats.samples_flushed.load(Ordering::Relaxed)));
 
         out.push_str("# TYPE tmb_blocks_written_total counter\n");
-        out.push_str(&format!("tmb_blocks_written_total{{level=\"0\"}} {}\n", self.stats.blocks_written_l0.load(Ordering::Relaxed)));
-        out.push_str(&format!("tmb_blocks_written_total{{level=\"1\"}} {}\n", self.stats.blocks_written_l1.load(Ordering::Relaxed)));
-        out.push_str(&format!("tmb_blocks_written_total{{level=\"2\"}} {}\n", self.stats.blocks_written_l2.load(Ordering::Relaxed)));
+        for (level, counter) in self.stats.blocks_written.iter().enumerate() {
+            out.push_str(&format!("tmb_blocks_written_total{{level=\"{level}\"}} {}\n", counter.load(Ordering::Relaxed)));
+        }
 
         // WAL counters
         let wal = &s["wal"];
@@ -930,14 +957,16 @@ impl Server {
         out.push_str(&format!("tmb_flushing_samples {}\n", s["flushing_samples"].as_u64().unwrap_or(0)));
 
         out.push_str("# TYPE tmb_blocks gauge\n");
-        out.push_str(&format!("tmb_blocks{{level=\"0\"}} {}\n", s["l0_blocks"].as_u64().unwrap_or(0)));
-        out.push_str(&format!("tmb_blocks{{level=\"1\"}} {}\n", s["l1_blocks"].as_u64().unwrap_or(0)));
-        out.push_str(&format!("tmb_blocks{{level=\"2\"}} {}\n", s["l2_blocks"].as_u64().unwrap_or(0)));
+        if let Some(levels) = s["blocks_by_level"].as_array() {
+            for (level, count) in levels.iter().enumerate() {
+                out.push_str(&format!("tmb_blocks{{level=\"{level}\"}} {}\n", count.as_u64().unwrap_or(0)));
+            }
+        }
 
         // Per-level block sample/series totals
         let empty = Vec::new();
         let blocks = s["blocks"].as_array().unwrap_or(&empty);
-        for level in 0..3u8 {
+        for level in 0..self.cfg.compact_levels {
             let mut total_samples = 0u64;
             let mut total_series = 0u64;
             let mut total_metrics = 0u64;

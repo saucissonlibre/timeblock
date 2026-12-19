@@ -46,13 +46,13 @@ struct Args {
     #[arg(long, default_value_t = 250_000)]
     flush_max_samples: usize,
     /// Blocks merged per compaction at each level.
-    #[arg(long, default_value_t = 4)]
+    #[arg(long, env = "TMB_COMPACT_FANIN", default_value_t = 4)]
     compact_fanin: usize,
-    #[arg(long, default_value_t = 60)]
+    #[arg(long, env = "TMB_COMPACT_INTERVAL_S", default_value_t = 60)]
     compact_interval_s: u64,
     /// Number of block levels (L0..L{n-1}). The top level is never compacted.
     /// Default 3 = L0→L1→L2. Set to 4 for L0→L1→L2→L3, etc.
-    #[arg(long, default_value_t = 3)]
+    #[arg(long, env = "TMB_COMPACT_LEVELS", default_value_t = 3)]
     compact_levels: u8,
     /// Simulated S3 latency: `local` (raw loopback), `zonal` (3 ms + 250 MiB/s) or `regional`
     /// (25 ms + 100 MiB/s).

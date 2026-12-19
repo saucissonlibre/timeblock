@@ -1,15 +1,25 @@
 #!/usr/bin/env python3
-"""OpenWeatherMap → tmb-server metrics collector.
+"""Metrics collector → tmb-server.
 
-Polls the OpenWeatherMap Current Weather API for a set of cities and pushes
-the results as Prometheus metrics via Remote Write 1.0 to a tmb-server.
+Two data sources, no API keys required:
+
+1. **Open-Meteo** (https://open-meteo.com) — free weather API, no auth.
+   Polls current weather for a set of global cities and pushes
+   temperature, humidity, pressure, wind, precipitation, etc.
+
+2. **tmb-server self-monitoring** — scrapes the tmb-server's own `/-/stats`
+   endpoint and re-ingests operational metrics (samples written, flushes,
+   compactions, S3 operation counts and latencies, block counts, etc.).
 
 Environment variables:
-  OPENWEATHERMAP_API_KEY   API key from openweathermap.org (required)
   TMB_WRITE_URL            Remote write endpoint (default: http://localhost:9099/api/v1/write)
   TMB_WRITE_TOKEN          Bearer token for the write endpoint (optional)
-  CITIES                   Comma-separated city names (default: a global spread)
+  TMB_READ_URL             Base URL for scraping tmb-server stats (default: derived from WRITE_URL)
+  TMB_READ_TOKEN           Bearer token for the stats endpoint (optional)
+  CITIES                   Comma-separated "Name,lat,lon" triples (default: global spread)
   POLL_INTERVAL_SECONDS    Seconds between polls (default: 60)
+  ENABLE_WEATHER           Set to "false" to disable weather polling (default: true)
+  ENABLE_SELFMON           Set to "false" to disable self-monitoring (default: true)
 """
 
 import os
@@ -28,11 +38,40 @@ except ImportError:
     sys.exit(1)
 
 # ---- Config ----
-API_KEY = os.environ.get("OPENWEATHERMAP_API_KEY", "")
 WRITE_URL = os.environ.get("TMB_WRITE_URL", "http://localhost:9099/api/v1/write")
 WRITE_TOKEN = os.environ.get("TMB_WRITE_TOKEN", "")
+READ_URL = os.environ.get("TMB_READ_URL", "")
+READ_TOKEN = os.environ.get("TMB_READ_TOKEN", "")
 POLL_INTERVAL = int(os.environ.get("POLL_INTERVAL_SECONDS", "60"))
-CITIES = os.environ.get("CITIES", "London,New York,Tokyo,Sydney,Sao Paulo,Cairo,Mumbai,Paris,Lagos,Berlin").split(",")
+ENABLE_WEATHER = os.environ.get("ENABLE_WEATHER", "true").lower() == "true"
+ENABLE_SELFMON = os.environ.get("ENABLE_SELFMON", "true").lower() == "true"
+
+# Default: 10 global cities as "Name,lat,lon"
+DEFAULT_CITIES = "London,51.5074,-0.1278,New York,40.7128,-74.0060,Tokyo,35.6762,139.6503,Sydney,-33.8688,151.2093,Sao Paulo,-23.5505,-46.6333,Cairo,30.0444,31.2357,Mumbai,19.0760,72.8777,Paris,48.8566,2.3522,Lagos,6.5244,3.3792,Berlin,52.5200,13.4050"
+
+
+def parse_cities():
+    raw = os.environ.get("CITIES", DEFAULT_CITIES)
+    parts = raw.split(",")
+    cities = []
+    for i in range(0, len(parts) - 2, 3):
+        name = parts[i].strip()
+        try:
+            lat = float(parts[i + 1].strip())
+            lon = float(parts[i + 2].strip())
+            cities.append((name, lat, lon))
+        except (ValueError, IndexError):
+            continue
+    return cities
+
+
+CITIES = parse_cities()
+
+# Derive READ_URL from WRITE_URL if not set
+# e.g. https://host/api/v1/write -> https://host
+if not READ_URL and WRITE_URL:
+    parts = urllib.parse.urlparse(WRITE_URL)
+    READ_URL = f"{parts.scheme}://{parts.netloc}"
 
 # ---- Minimal protobuf encoding for Prometheus Remote Write 1.0 ----
 
@@ -78,76 +117,90 @@ def write_request(series_list):
         msg += length_delim(1, ts)
     return msg
 
-# ---- OpenWeatherMap polling ----
+# ---- Open-Meteo polling (no API key needed) ----
 
-def fetch_weather(city):
-    """Fetch current weather for a city. Returns a dict of metric_name -> value."""
-    url = f"https://api.openweathermap.org/data/2.5/weather?q={urllib.parse.quote(city)}&appid={API_KEY}&units=metric"
+def fetch_weather(name, lat, lon):
+    """Fetch current weather from Open-Meteo. No API key required."""
+    params = urllib.parse.urlencode({
+        "latitude": lat,
+        "longitude": lon,
+        "current": "temperature_2m,relative_humidity_2m,apparent_temperature,precipitation,rain,weather_code,cloud_cover,pressure_msl,surface_pressure,wind_speed_10m,wind_direction_10m,wind_gusts_10m",
+        "timezone": "UTC",
+    })
+    url = f"https://api.open-meteo.com/v1/forecast?{params}"
     req = urllib.request.Request(url)
     with urllib.request.urlopen(req, timeout=15) as resp:
         data = json.loads(resp.read())
     
-    metrics = {}
-    main = data.get("main", {})
-    wind = data.get("wind", {})
-    clouds = data.get("clouds", {})
-    rain = data.get("rain", {})
-    snow = data.get("snow", {})
-    sys_data = data.get("sys", {})
-    
-    metrics["temperature_celsius"] = main.get("temp")
-    metrics["feels_like_celsius"] = main.get("feels_like")
-    metrics["temp_min_celsius"] = main.get("temp_min")
-    metrics["temp_max_celsius"] = main.get("temp_max")
-    metrics["pressure_hpa"] = main.get("pressure")
-    metrics["humidity_percent"] = main.get("humidity")
-    metrics["visibility_meters"] = data.get("visibility")
-    metrics["wind_speed_ms"] = wind.get("speed")
-    metrics["wind_direction_degrees"] = wind.get("deg")
-    metrics["wind_gust_ms"] = wind.get("gust")
-    metrics["cloudiness_percent"] = clouds.get("all")
-    metrics["rain_1h_mm"] = rain.get("1h", 0.0)
-    metrics["rain_3h_mm"] = rain.get("3h", 0.0)
-    metrics["snow_1h_mm"] = snow.get("1h", 0.0)
-    metrics["snow_3h_mm"] = snow.get("3h", 0.0)
-    metrics["sunrise_timestamp"] = sys_data.get("sunrise")
-    metrics["sunset_timestamp"] = sys_data.get("sunset")
-    metrics["country_code"] = None  # string label, handled separately
-    
+    current = data.get("current", {})
+    metrics = {
+        "temperature_celsius": current.get("temperature_2m"),
+        "feels_like_celsius": current.get("apparent_temperature"),
+        "humidity_percent": current.get("relative_humidity_2m"),
+        "precipitation_mm": current.get("precipitation"),
+        "rain_mm": current.get("rain"),
+        "weather_code": current.get("weather_code"),
+        "cloud_cover_percent": current.get("cloud_cover"),
+        "pressure_hpa": current.get("pressure_msl"),
+        "surface_pressure_hpa": current.get("surface_pressure"),
+        "wind_speed_kmh": current.get("wind_speed_10m"),
+        "wind_direction_degrees": current.get("wind_direction_10m"),
+        "wind_gusts_kmh": current.get("wind_gusts_10m"),
+    }
     return {
         "metrics": {k: v for k, v in metrics.items() if v is not None},
-        "city": data.get("name", city),
-        "country": sys_data.get("country", ""),
-        "weather_main": data.get("weather", [{}])[0].get("main", ""),
-        "weather_description": data.get("weather", [{}])[0].get("description", ""),
+        "city": name,
+        "country": "",
     }
+
+# ---- tmb-server self-monitoring ----
+
+def fetch_selfmon():
+    """Scrape tmb-server /-/stats and flatten into metrics."""
+    url = f"{READ_URL}/-/stats"
+    req = urllib.request.Request(url)
+    if READ_TOKEN:
+        req.add_header("Authorization", f"Bearer {READ_TOKEN}")
+    with urllib.request.urlopen(req, timeout=15) as resp:
+        stats = json.loads(resp.read())
+    
+    metrics = {}
+    
+    # Top-level counters
+    for key in ["compactions", "flushes", "flushing_samples", "hot_samples",
+                "l0_blocks", "l1_blocks", "l2_blocks", "read_requests",
+                "samples_written", "write_requests"]:
+        val = stats.get(key)
+        if isinstance(val, (int, float)):
+            metrics[f"tmb_{key}"] = float(val)
+    
+    # Ready as a boolean metric
+    metrics["tmb_ready"] = 1.0 if stats.get("ready") else 0.0
+    
+    # Block counts by level
+    blocks = stats.get("blocks", [])
+    metrics["tmb_blocks_total"] = float(len(blocks))
+    for b in blocks:
+        level = b.get("level", 0)
+        metrics[f"tmb_block_samples_L{level}"] = metrics.get(f"tmb_block_samples_L{level}", 0.0) + b.get("num_samples", 0)
+        metrics[f"tmb_block_series_L{level}"] = metrics.get(f"tmb_block_series_L{level}", 0.0) + b.get("num_series", 0)
+    
+    # S3 operation stats
+    s3 = stats.get("s3", {})
+    for op in ["get", "put", "delete", "list"]:
+        op_stats = s3.get(op, {})
+        if isinstance(op_stats, dict):
+            metrics[f"tmb_s3_{op}_calls"] = float(op_stats.get("calls", 0))
+            metrics[f"tmb_s3_{op}_p50_ms"] = float(op_stats.get("p50_ms", 0.0))
+            metrics[f"tmb_s3_{op}_p95_ms"] = float(op_stats.get("p95_ms", 0.0))
+            metrics[f"tmb_s3_{op}_bytes"] = float(op_stats.get("bytes", 0))
+    
+    return metrics
 
 # ---- Remote write ----
 
-def push_metrics(all_data, timestamp_ms):
+def push_metrics(series_list, timestamp_ms):
     """Push all collected metrics to tmb-server via Remote Write."""
-    series_list = []
-    
-    for data in all_data:
-        city = data["city"]
-        country = data["country"]
-        weather = data["weather_main"]
-        
-        base_labels = [
-            ("city", city),
-            ("country", country),
-            ("job", "openweathermap"),
-        ]
-        
-        for metric_name, value in data["metrics"].items():
-            if value is None:
-                continue
-            labels = [("__name__", f"openweathermap_{metric_name}")] + base_labels
-            # Add weather condition as a label for the temperature metric
-            if metric_name == "temperature_celsius":
-                labels.append(("condition", weather))
-            series_list.append(timeseries(labels, [(float(value), timestamp_ms)]))
-    
     if not series_list:
         return
     
@@ -164,41 +217,72 @@ def push_metrics(all_data, timestamp_ms):
         if resp.status not in (200, 204):
             raise Exception(f"Write failed: HTTP {resp.status}")
 
+def build_weather_series(all_data, timestamp_ms):
+    series_list = []
+    for data in all_data:
+        city = data["city"]
+        base_labels = [("city", city), ("job", "open-meteo")]
+        for metric_name, value in data["metrics"].items():
+            if value is None:
+                continue
+            labels = [("__name__", f"weather_{metric_name}")] + base_labels
+            series_list.append(timeseries(labels, [(float(value), timestamp_ms)]))
+    return series_list
+
+def build_selfmon_series(metrics, timestamp_ms):
+    series_list = []
+    for metric_name, value in metrics.items():
+        labels = [("__name__", metric_name), ("job", "tmb-selfmon")]
+        series_list.append(timeseries(labels, [(float(value), timestamp_ms)]))
+    return series_list
+
 # ---- Main loop ----
 
 def main():
-    if not API_KEY:
-        print("FATAL: OPENWEATHERMAP_API_KEY not set", file=sys.stderr)
-        sys.exit(1)
-    
-    print(f"OpenWeatherMap collector starting")
+    print(f"Metrics collector starting")
     print(f"  Write URL: {WRITE_URL}")
-    print(f"  Cities: {', '.join(CITIES)}")
+    print(f"  Read URL: {READ_URL}")
+    print(f"  Weather: {'enabled' if ENABLE_WEATHER else 'disabled'} ({len(CITIES)} cities)")
+    print(f"  Self-monitoring: {'enabled' if ENABLE_SELFMON else 'disabled'}")
     print(f"  Poll interval: {POLL_INTERVAL}s")
     
     while True:
         try:
             now_ms = int(time.time() * 1000)
-            all_data = []
-            errors = 0
+            all_series = []
             
-            for city in CITIES:
-                city = city.strip()
-                if not city:
-                    continue
+            # Weather data
+            if ENABLE_WEATHER:
+                weather_data = []
+                errors = 0
+                for name, lat, lon in CITIES:
+                    try:
+                        data = fetch_weather(name, lat, lon)
+                        weather_data.append(data)
+                    except Exception as e:
+                        print(f"  ERROR fetching weather for {name}: {e}", file=sys.stderr)
+                        errors += 1
+                
+                if weather_data:
+                    series = build_weather_series(weather_data, now_ms)
+                    all_series.extend(series)
+                    total = sum(len(d["metrics"]) for d in weather_data)
+                    print(f"  Weather: {total} metrics from {len(weather_data)} cities (errors: {errors})")
+            
+            # Self-monitoring
+            if ENABLE_SELFMON and READ_URL:
                 try:
-                    data = fetch_weather(city)
-                    all_data.append(data)
+                    selfmon_metrics = fetch_selfmon()
+                    series = build_selfmon_series(selfmon_metrics, now_ms)
+                    all_series.extend(series)
+                    print(f"  Selfmon: {len(selfmon_metrics)} metrics")
                 except Exception as e:
-                    print(f"  ERROR fetching {city}: {e}", file=sys.stderr)
-                    errors += 1
+                    print(f"  ERROR selfmon: {e}", file=sys.stderr)
             
-            if all_data:
-                push_metrics(all_data, now_ms)
-                total_metrics = sum(len(d["metrics"]) for d in all_data)
-                print(f"  Pushed {total_metrics} metrics from {len(all_data)} cities (errors: {errors})")
-            else:
-                print(f"  No data collected (errors: {errors})", file=sys.stderr)
+            # Push everything
+            if all_series:
+                push_metrics(all_series, now_ms)
+                print(f"  Pushed {len(all_series)} series total")
             
         except Exception as e:
             print(f"  ERROR in poll loop: {e}", file=sys.stderr)

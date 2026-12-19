@@ -59,6 +59,12 @@ pub struct Config {
     pub s3_profile: S3Profile,
     /// How long a catalog listing may be served from memory; `0` reads S3 on every query.
     pub catalog_cache_ms: u64,
+    /// Bearer token required on read endpoints (`/api/v1/read`, `/api/v1/query`,
+    /// `/api/v1/query_range`). `None` leaves them open.
+    pub read_token: Option<String>,
+    /// Bearer token required on write endpoints (`/api/v1/write`, `/v1/metrics`).
+    /// `None` leaves them open.
+    pub write_token: Option<String>,
 }
 
 impl Default for Config {
@@ -78,11 +84,13 @@ impl Default for Config {
             compact_interval_s: 60,
             s3_profile: S3Profile::Local,
             catalog_cache_ms: 1000,
+            read_token: None,
+            write_token: None,
         }
     }
 }
 
-/// Counters for `GET /-/stats`.
+/// Counters for `GET /-/stats` and `GET /metrics`.
 #[derive(Debug, Default)]
 pub struct Stats {
     pub write_requests: AtomicU64,
@@ -90,6 +98,13 @@ pub struct Stats {
     pub read_requests: AtomicU64,
     pub flushes: AtomicU64,
     pub compactions: AtomicU64,
+    pub query_requests: AtomicU64,
+    pub query_errors: AtomicU64,
+    pub auth_failures: AtomicU64,
+    pub blocks_written_l0: AtomicU64,
+    pub blocks_written_l1: AtomicU64,
+    pub blocks_written_l2: AtomicU64,
+    pub samples_flushed: AtomicU64,
 }
 
 /// One shard's in-memory buffers: the samples its own WAL has committed but no flush has sealed.
@@ -401,6 +416,8 @@ impl Server {
             st.flushing = None;
         }
         self.stats.flushes.fetch_add(1, Ordering::Relaxed);
+        self.stats.blocks_written_l0.fetch_add(1, Ordering::Relaxed);
+        self.stats.samples_flushed.fetch_add(entry.num_samples, Ordering::Relaxed);
         // The block is live, so the samples are durable: a cursor/GC failure only leaves fragments
         // that the next flush prunes.
         let cursor = {
@@ -499,6 +516,11 @@ impl Server {
             let _ = self.store.delete(&Path::from(block.path.clone())).await;
         }
         self.stats.compactions.fetch_add(1, Ordering::Relaxed);
+        match level {
+            1 => self.stats.blocks_written_l1.fetch_add(1, Ordering::Relaxed),
+            2 => self.stats.blocks_written_l2.fetch_add(1, Ordering::Relaxed),
+            _ => 0,
+        };
         tracing::info!(level, blocks = ids.len(), samples = entry.num_samples, "compacted");
         Ok(Some(entry))
     }
@@ -851,6 +873,114 @@ impl Server {
             "sync_wal": self.cfg.sync_wal,
         }))
     }
+
+    /// Prometheus text exposition format for `GET /metrics`.
+    pub async fn metrics_text(&self) -> Result<String> {
+        let stats = self.stats_json().await?;
+        let mut out = String::with_capacity(4096);
+        let s = &stats;
+
+        // ---- Counters ----
+        out.push_str("# TYPE tmb_write_requests_total counter\n");
+        out.push_str(&format!("tmb_write_requests_total {}\n", s["write_requests"].as_u64().unwrap_or(0)));
+        out.push_str("# TYPE tmb_samples_written_total counter\n");
+        out.push_str(&format!("tmb_samples_written_total {}\n", s["samples_written"].as_u64().unwrap_or(0)));
+        out.push_str("# TYPE tmb_read_requests_total counter\n");
+        out.push_str(&format!("tmb_read_requests_total {}\n", s["read_requests"].as_u64().unwrap_or(0)));
+        out.push_str("# TYPE tmb_query_requests_total counter\n");
+        out.push_str(&format!("tmb_query_requests_total {}\n", self.stats.query_requests.load(Ordering::Relaxed)));
+        out.push_str("# TYPE tmb_query_errors_total counter\n");
+        out.push_str(&format!("tmb_query_errors_total {}\n", self.stats.query_errors.load(Ordering::Relaxed)));
+        out.push_str("# TYPE tmb_auth_failures_total counter\n");
+        out.push_str(&format!("tmb_auth_failures_total {}\n", self.stats.auth_failures.load(Ordering::Relaxed)));
+        out.push_str("# TYPE tmb_flushes_total counter\n");
+        out.push_str(&format!("tmb_flushes_total {}\n", s["flushes"].as_u64().unwrap_or(0)));
+        out.push_str("# TYPE tmb_compactions_total counter\n");
+        out.push_str(&format!("tmb_compactions_total {}\n", s["compactions"].as_u64().unwrap_or(0)));
+        out.push_str("# TYPE tmb_samples_flushed_total counter\n");
+        out.push_str(&format!("tmb_samples_flushed_total {}\n", self.stats.samples_flushed.load(Ordering::Relaxed)));
+
+        out.push_str("# TYPE tmb_blocks_written_total counter\n");
+        out.push_str(&format!("tmb_blocks_written_total{{level=\"0\"}} {}\n", self.stats.blocks_written_l0.load(Ordering::Relaxed)));
+        out.push_str(&format!("tmb_blocks_written_total{{level=\"1\"}} {}\n", self.stats.blocks_written_l1.load(Ordering::Relaxed)));
+        out.push_str(&format!("tmb_blocks_written_total{{level=\"2\"}} {}\n", self.stats.blocks_written_l2.load(Ordering::Relaxed)));
+
+        // WAL counters
+        let wal = &s["wal"];
+        out.push_str("# TYPE tmb_wal_fragments_written_total counter\n");
+        out.push_str(&format!("tmb_wal_fragments_written_total {}\n", wal["fragments_written"].as_u64().unwrap_or(0)));
+
+        // S3 request counters
+        if let Some(s3) = s["s3"].as_object() {
+            out.push_str("# TYPE tmb_s3_requests_total counter\n");
+            for op in ["get", "put", "delete", "head"] {
+                if let Some(op_stats) = s3.get(op) {
+                    let calls = op_stats["calls"].as_u64().unwrap_or(0);
+                    out.push_str(&format!("tmb_s3_requests_total{{op=\"{op}\"}} {calls}\n"));
+                }
+            }
+        }
+
+        // ---- Gauges ----
+        out.push_str("# TYPE tmb_ready gauge\n");
+        out.push_str(&format!("tmb_ready {}\n", if s["ready"].as_bool().unwrap_or(false) { 1 } else { 0 }));
+        out.push_str("# TYPE tmb_hot_samples gauge\n");
+        out.push_str(&format!("tmb_hot_samples {}\n", s["hot_samples"].as_u64().unwrap_or(0)));
+        out.push_str("# TYPE tmb_flushing_samples gauge\n");
+        out.push_str(&format!("tmb_flushing_samples {}\n", s["flushing_samples"].as_u64().unwrap_or(0)));
+
+        out.push_str("# TYPE tmb_blocks gauge\n");
+        out.push_str(&format!("tmb_blocks{{level=\"0\"}} {}\n", s["l0_blocks"].as_u64().unwrap_or(0)));
+        out.push_str(&format!("tmb_blocks{{level=\"1\"}} {}\n", s["l1_blocks"].as_u64().unwrap_or(0)));
+        out.push_str(&format!("tmb_blocks{{level=\"2\"}} {}\n", s["l2_blocks"].as_u64().unwrap_or(0)));
+
+        // Per-level block sample/series totals
+        let empty = Vec::new();
+        let blocks = s["blocks"].as_array().unwrap_or(&empty);
+        for level in 0..3u8 {
+            let mut total_samples = 0u64;
+            let mut total_series = 0u64;
+            let mut total_metrics = 0u64;
+            for b in blocks {
+                if b["level"].as_u64().unwrap_or(0) == level as u64 {
+                    total_samples += b["num_samples"].as_u64().unwrap_or(0);
+                    total_series += b["num_series"].as_u64().unwrap_or(0);
+                    total_metrics += b["metrics"].as_u64().unwrap_or(0);
+                }
+            }
+            out.push_str(&format!("tmb_block_samples{{level=\"{level}\"}} {total_samples}\n"));
+            out.push_str(&format!("tmb_block_series{{level=\"{level}\"}} {total_series}\n"));
+            out.push_str(&format!("tmb_block_metrics{{level=\"{level}\"}} {total_metrics}\n"));
+        }
+        out.push_str("# TYPE tmb_block_samples gauge\n");
+        out.push_str("# TYPE tmb_block_series gauge\n");
+        out.push_str("# TYPE tmb_block_metrics gauge\n");
+
+        // WAL gauges
+        out.push_str("# TYPE tmb_wal_pending_fragments gauge\n");
+        out.push_str(&format!("tmb_wal_pending_fragments {}\n", wal["fragments"].as_u64().unwrap_or(0)));
+        out.push_str("# TYPE tmb_wal_next_seq gauge\n");
+        out.push_str(&format!("tmb_wal_next_seq {}\n", wal["next_seq"].as_u64().unwrap_or(0)));
+        out.push_str("# TYPE tmb_wal_compacted_through_seq gauge\n");
+        out.push_str(&format!("tmb_wal_compacted_through_seq {}\n", wal["compacted_through_seq"].as_u64().unwrap_or(0)));
+        out.push_str("# TYPE tmb_wal_shards gauge\n");
+        out.push_str(&format!("tmb_wal_shards {}\n", s["wal_shards"].as_u64().unwrap_or(0)));
+
+        // S3 latency gauges (p50/p95 from the rolling window)
+        if let Some(s3) = s["s3"].as_object() {
+            out.push_str("# TYPE tmb_s3_request_duration_ms gauge\n");
+            for op in ["get", "put", "delete", "head"] {
+                if let Some(op_stats) = s3.get(op) {
+                    let p50 = op_stats["p50_ms"].as_f64().unwrap_or(0.0);
+                    let p95 = op_stats["p95_ms"].as_f64().unwrap_or(0.0);
+                    out.push_str(&format!("tmb_s3_request_duration_ms{{op=\"{op}\",quantile=\"0.5\"}} {p50}\n"));
+                    out.push_str(&format!("tmb_s3_request_duration_ms{{op=\"{op}\",quantile=\"0.95\"}} {p95}\n"));
+                }
+            }
+        }
+
+        Ok(out)
+    }
 }
 
 /// The response body of one Remote Read request and the trace of its last query.
@@ -973,18 +1103,25 @@ fn is_missing_object(e: &Error) -> bool {
 
 /// The S3 (or S3-compatible) store, with the CAS preconditions the WAL and catalog depend on.
 pub fn s3_store(endpoint: &str, bucket: &str, access_key: &str, secret_key: &str) -> Result<Arc<dyn ObjectStore>> {
-    let s3 = AmazonS3Builder::new()
+    let region = std::env::var("TMB_S3_REGION").unwrap_or_else(|_| "us-east-1".into());
+    let virtual_host = std::env::var("TMB_S3_VIRTUAL_HOST").map(|v| v == "true" || v == "1").unwrap_or(false);
+    let skip_conditional_put =
+        std::env::var("TMB_S3_SKIP_CONDITIONAL_PUT").map(|v| v == "true" || v == "1").unwrap_or(false);
+    let mut builder = AmazonS3Builder::new()
         .with_endpoint(endpoint)
         .with_bucket_name(bucket)
-        .with_region("us-east-1")
+        .with_region(&region)
         .with_access_key_id(access_key)
         .with_secret_access_key(secret_key)
         .with_allow_http(true)
-        // versitygw/MinIO honour both: `If-None-Match: *` for PutMode::Create and
-        // `If-Match: <etag>` (412 on mismatch) for PutMode::Update.
-        .with_conditional_put(S3ConditionalPut::ETagMatch)
-        .build()
-        .map_err(|e| Error::Tmb(tmb_core::TmbError::ObjectStore(e)))?;
+        .with_virtual_hosted_style_request(virtual_host);
+    // versitygw/MinIO honour both: `If-None-Match: *` for PutMode::Create and
+    // `If-Match: <etag>` (412 on mismatch) for PutMode::Update. Some S3-compatible
+    // stores (e.g. Railway buckets) reject conditional headers; opt out via env.
+    if !skip_conditional_put {
+        builder = builder.with_conditional_put(S3ConditionalPut::ETagMatch);
+    }
+    let s3 = builder.build().map_err(|e| Error::Tmb(tmb_core::TmbError::ObjectStore(e)))?;
     Ok(Arc::new(s3))
 }
 

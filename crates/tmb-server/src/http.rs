@@ -8,6 +8,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use axum::body::Bytes;
 use axum::extract::State;
 use axum::http::{header, HeaderMap, HeaderName, HeaderValue, StatusCode, Uri};
+use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::Router;
@@ -29,9 +30,48 @@ pub fn router(server: Arc<Server>) -> Router {
         .route("/-/flush", post(flush))
         .route("/-/compact", post(compact))
         .route("/-/stats", get(stats))
+        .route("/metrics", get(prometheus_metrics))
         .route("/-/queries", get(queries))
         .route("/-/queries/reset", post(queries_reset))
+        .layer(axum::middleware::from_fn_with_state(server.clone(), auth))
         .with_state(server)
+}
+
+/// Bearer-token auth. Read endpoints check `read_token`, write endpoints check `write_token`,
+/// admin endpoints (`/-/…`) check either. When the corresponding token is `None` the endpoint
+/// is open. Health/readiness is always open so Railway can probe it.
+async fn auth(
+    State(server): State<Arc<Server>>,
+    request: axum::extract::Request,
+    next: Next,
+) -> Response {
+    let path = request.uri().path();
+    if path == "/-/ready" {
+        return next.run(request).await;
+    }
+    let is_write = path == "/api/v1/write" || path == "/v1/metrics";
+    let is_admin = path.starts_with("/-/") && path != "/-/ready";
+    let required = if is_write {
+        server.cfg.write_token.as_deref()
+    } else if is_admin {
+        server.cfg.read_token.as_deref().or(server.cfg.write_token.as_deref())
+    } else {
+        server.cfg.read_token.as_deref()
+    };
+    if let Some(token) = required {
+        let ok = request
+            .headers()
+            .get(header::AUTHORIZATION)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.strip_prefix("Bearer "))
+            .map(|t| t == token)
+            .unwrap_or(false);
+        if !ok {
+            server.stats.auth_failures.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            return (StatusCode::UNAUTHORIZED, "unauthorized\n").into_response();
+        }
+    }
+    next.run(request).await
 }
 
 /// `400` for anything the client sent wrong, `500` for our own failures.
@@ -152,6 +192,13 @@ async fn stats(State(server): State<Arc<Server>>) -> Result<String, Error> {
     Ok(serde_json::to_string_pretty(&server.stats_json().await?)?)
 }
 
+async fn prometheus_metrics(State(server): State<Arc<Server>>) -> Result<Response, Error> {
+    let body = server.metrics_text().await?;
+    let mut headers = HeaderMap::new();
+    headers.insert(header::CONTENT_TYPE, HeaderValue::from_static("text/plain; version=0.0.4; charset=utf-8"));
+    Ok((headers, body).into_response())
+}
+
 async fn queries(State(server): State<Arc<Server>>) -> Result<String, Error> {
     Ok(serde_json::to_string_pretty(&server.queries_json())?)
 }
@@ -164,16 +211,24 @@ async fn queries_reset(State(server): State<Arc<Server>>) -> String {
 // ---- PromQL HTTP API ------------------------------------------------------------------------
 
 async fn query(State(server): State<Arc<Server>>, uri: Uri, body: Bytes) -> Response {
-    match run_query(server, uri, body, false).await {
+    server.stats.query_requests.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    match run_query(server.clone(), uri, body, false).await {
         Ok(json) => axum::Json(json).into_response(),
-        Err(e) => promql_error(e),
+        Err(e) => {
+            server.stats.query_errors.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            promql_error(e)
+        }
     }
 }
 
 async fn query_range(State(server): State<Arc<Server>>, uri: Uri, body: Bytes) -> Response {
-    match run_query(server, uri, body, true).await {
+    server.stats.query_requests.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    match run_query(server.clone(), uri, body, true).await {
         Ok(json) => axum::Json(json).into_response(),
-        Err(e) => promql_error(e),
+        Err(e) => {
+            server.stats.query_errors.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            promql_error(e)
+        }
     }
 }
 

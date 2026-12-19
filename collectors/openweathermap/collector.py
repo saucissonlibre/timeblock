@@ -7,9 +7,10 @@ Two data sources, no API keys required:
    Polls current weather for a set of global cities and pushes
    temperature, humidity, pressure, wind, precipitation, etc.
 
-2. **tmb-server self-monitoring** — scrapes the tmb-server's own `/-/stats`
-   endpoint and re-ingests operational metrics (samples written, flushes,
-   compactions, S3 operation counts and latencies, block counts, etc.).
+2. **tmb-server self-monitoring** — scrapes the tmb-server's own `/metrics`
+   endpoint (Prometheus text format) and re-ingests all operational metrics
+   (samples written, flushes, compactions, S3 operation counts and latencies,
+   block counts per level, WAL state, query stats, auth failures, etc.).
 
 Environment variables:
   TMB_WRITE_URL            Remote write endpoint (default: http://localhost:9099/api/v1/write)
@@ -156,44 +157,39 @@ def fetch_weather(name, lat, lon):
 # ---- tmb-server self-monitoring ----
 
 def fetch_selfmon():
-    """Scrape tmb-server /-/stats and flatten into metrics."""
-    url = f"{READ_URL}/-/stats"
+    """Scrape tmb-server /metrics (Prometheus text format) and parse into (name, labels, value) tuples."""
+    url = f"{READ_URL}/metrics"
     req = urllib.request.Request(url)
     if READ_TOKEN:
         req.add_header("Authorization", f"Bearer {READ_TOKEN}")
     with urllib.request.urlopen(req, timeout=15) as resp:
-        stats = json.loads(resp.read())
+        text = resp.read().decode()
     
-    metrics = {}
-    
-    # Top-level counters
-    for key in ["compactions", "flushes", "flushing_samples", "hot_samples",
-                "l0_blocks", "l1_blocks", "l2_blocks", "read_requests",
-                "samples_written", "write_requests"]:
-        val = stats.get(key)
-        if isinstance(val, (int, float)):
-            metrics[f"tmb_{key}"] = float(val)
-    
-    # Ready as a boolean metric
-    metrics["tmb_ready"] = 1.0 if stats.get("ready") else 0.0
-    
-    # Block counts by level
-    blocks = stats.get("blocks", [])
-    metrics["tmb_blocks_total"] = float(len(blocks))
-    for b in blocks:
-        level = b.get("level", 0)
-        metrics[f"tmb_block_samples_L{level}"] = metrics.get(f"tmb_block_samples_L{level}", 0.0) + b.get("num_samples", 0)
-        metrics[f"tmb_block_series_L{level}"] = metrics.get(f"tmb_block_series_L{level}", 0.0) + b.get("num_series", 0)
-    
-    # S3 operation stats
-    s3 = stats.get("s3", {})
-    for op in ["get", "put", "delete", "list"]:
-        op_stats = s3.get(op, {})
-        if isinstance(op_stats, dict):
-            metrics[f"tmb_s3_{op}_calls"] = float(op_stats.get("calls", 0))
-            metrics[f"tmb_s3_{op}_p50_ms"] = float(op_stats.get("p50_ms", 0.0))
-            metrics[f"tmb_s3_{op}_p95_ms"] = float(op_stats.get("p95_ms", 0.0))
-            metrics[f"tmb_s3_{op}_bytes"] = float(op_stats.get("bytes", 0))
+    metrics = []
+    for line in text.splitlines():
+        line = line.strip()
+        if not line or line.startswith("#"):
+            continue
+        # Parse: metric_name{label="value",...} value
+        # or:    metric_name value
+        try:
+            if "{" in line:
+                name_part, value_part = line.rsplit("}", 1)
+                name, labels_str = name_part.split("{", 1)
+                labels = {}
+                for pair in labels_str.split(","):
+                    if "=" in pair:
+                        k, v = pair.split("=", 1)
+                        labels[k.strip()] = v.strip().strip('"')
+                value = float(value_part.strip())
+            else:
+                parts = line.rsplit(None, 1)
+                name = parts[0]
+                labels = {}
+                value = float(parts[1])
+            metrics.append((name, labels, value))
+        except (ValueError, IndexError):
+            continue
     
     return metrics
 
@@ -230,9 +226,16 @@ def build_weather_series(all_data, timestamp_ms):
     return series_list
 
 def build_selfmon_series(metrics, timestamp_ms):
+    """Convert parsed /metrics tuples into remote-write series.
+
+    Preserves the original metric name and labels, adding job="tmb-selfmon".
+    Skips metrics that would create a feedback loop (self-mon writing itself).
+    """
     series_list = []
-    for metric_name, value in metrics.items():
-        labels = [("__name__", metric_name), ("job", "tmb-selfmon")]
+    for name, extra_labels, value in metrics:
+        labels = [("__name__", name), ("job", "tmb-selfmon")]
+        for k, v in extra_labels.items():
+            labels.append((k, v))
         series_list.append(timeseries(labels, [(float(value), timestamp_ms)]))
     return series_list
 

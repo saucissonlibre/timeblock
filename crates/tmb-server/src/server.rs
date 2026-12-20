@@ -1,7 +1,7 @@
 //! `Server`: the zero-gap hot/flushing/block state, one group-commit WAL task per shard, the
 //! flusher, the L0→L1→L2 compactor, and the query path.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -33,13 +33,34 @@ const QUERY_LOG_CAPACITY: usize = 1000;
 /// headroom for a compaction that stepped two levels while the re-plan was in flight.
 const QUERY_ATTEMPTS: usize = 4;
 
+/// Connection details for one named S3 store.
+#[derive(Debug, Clone)]
+pub struct StoreConfig {
+    pub endpoint: String,
+    pub bucket: String,
+    pub access_key: String,
+    pub secret_key: String,
+}
+
+/// Per-level compaction configuration.
+#[derive(Debug, Clone)]
+pub struct LevelConfig {
+    /// Blocks of this level merged into one block of the next level once this many accumulate.
+    /// Ignored on the top level, which is never compacted.
+    pub fanin: usize,
+    /// Logical name of the store this level's blocks live on (key into `Config::stores`).
+    pub store: String,
+}
+
 /// Everything the HTTP server and the background tasks need to know.
 #[derive(Debug, Clone)]
 pub struct Config {
     pub listen: String,
-    /// S3 endpoint of the block store.
-    pub endpoint: String,
-    pub bucket: String,
+    /// Named S3 store configs. The store named by `levels[0].store` also backs the WAL and catalog.
+    pub stores: HashMap<String, StoreConfig>,
+    /// Per-level config: `levels[i]` configures Li. The last entry is the top level (never
+    /// compacted; its `fanin` is ignored). Default 3 entries = L0→L1→L2.
+    pub levels: Vec<LevelConfig>,
     /// Key prefix of the WAL, cursor and blocks.
     pub prefix: String,
     /// Group-commit interval of one shard: how long a write may wait to share a fragment.
@@ -54,11 +75,7 @@ pub struct Config {
     pub sync_wal: bool,
     pub flush_interval_s: u64,
     pub flush_max_samples: usize,
-    pub compact_fanin: usize,
     pub compact_interval_s: u64,
-    /// Number of block levels (L0..L{compact_levels-1}). The top level is never compacted.
-    /// Default 3 = L0→L1→L2. Set to 4 for L0→L1→L2→L3, etc.
-    pub compact_levels: u8,
     /// Simulated latency of the bucket underneath, so the server can be benchmarked like real S3.
     pub s3_profile: S3Profile,
     /// How long a catalog listing may be served from memory; `0` reads S3 on every query.
@@ -71,12 +88,43 @@ pub struct Config {
     pub write_token: Option<String>,
 }
 
+impl Config {
+    /// Number of compaction levels (L0..L{n-1}).
+    pub fn compact_levels(&self) -> u8 {
+        self.levels.len() as u8
+    }
+
+    /// Fanin for compaction out of `level` (merging into `level + 1`).
+    pub fn fanin(&self, level: u8) -> usize {
+        self.levels.get(level as usize).map(|l| l.fanin).unwrap_or(4)
+    }
+
+    /// Logical store name for `level`'s blocks.
+    pub fn store_name(&self, level: u8) -> &str {
+        self.levels.get(level as usize).map(|l| l.store.as_str()).unwrap_or("default")
+    }
+}
+
 impl Default for Config {
     fn default() -> Self {
+        let mut stores = HashMap::new();
+        stores.insert(
+            "default".into(),
+            StoreConfig {
+                endpoint: "http://127.0.0.1:7070".into(),
+                bucket: "tmb-bench".into(),
+                access_key: "tmbadmin".into(),
+                secret_key: "tmbsecret123".into(),
+            },
+        );
         Self {
             listen: "127.0.0.1:9099".into(),
-            endpoint: "http://127.0.0.1:7070".into(),
-            bucket: "tmb-bench".into(),
+            stores,
+            levels: vec![
+                LevelConfig { fanin: 4, store: "default".into() },
+                LevelConfig { fanin: 4, store: "default".into() },
+                LevelConfig { fanin: 4, store: "default".into() },
+            ],
             prefix: "tmb-server".into(),
             wal_interval_ms: 500,
             wal_max_bytes: 4 << 20,
@@ -84,9 +132,7 @@ impl Default for Config {
             sync_wal: true,
             flush_interval_s: 30,
             flush_max_samples: 250_000,
-            compact_fanin: 4,
             compact_interval_s: 60,
-            compact_levels: 3,
             s3_profile: S3Profile::Local,
             catalog_cache_ms: 1000,
             read_token: None,
@@ -203,10 +249,38 @@ impl SeriesSamples {
     }
 }
 
+/// Resolves which `ObjectStore` backs each compaction level, and which backs the WAL + catalog.
+///
+/// Levels that share a store name in [`Config::levels`] share the same `Arc`, so a single-store
+/// deployment is one client however many levels there are.
+struct StoreRouter {
+    /// Store per level, indexed by level.
+    by_level: Vec<Arc<dyn ObjectStore>>,
+    /// Store name per level, indexed by level (for `BlockEntry.store`).
+    names: Vec<String>,
+    /// The store backing the WAL and catalog: `levels[0]`'s store.
+    default: Arc<dyn ObjectStore>,
+    /// The default store's name.
+    default_name: String,
+}
+
+impl StoreRouter {
+    fn for_level(&self, level: u8) -> &Arc<dyn ObjectStore> {
+        self.by_level.get(level as usize).unwrap_or(&self.default)
+    }
+
+    fn name_for_level(&self, level: u8) -> &str {
+        self.names.get(level as usize).map(String::as_str).unwrap_or(&self.default_name)
+    }
+}
+
 pub struct Server {
     pub cfg: Config,
-    store: Arc<dyn ObjectStore>,
-    /// The same store, typed so `/-/stats` and the per-query counters can read it.
+    /// Per-level store resolution.
+    stores: StoreRouter,
+    /// All named stores, keyed by name, for resolving `BlockEntry.store` on the read path.
+    named_stores: HashMap<String, Arc<dyn ObjectStore>>,
+    /// The default (WAL/catalog) store's observer, for `/-/stats` and per-query counters.
     obs: Arc<ObservingObjectStore>,
     catalog: Arc<dyn BlockCatalog>,
     shards: Vec<Shard>,
@@ -228,16 +302,54 @@ pub struct Server {
 }
 
 impl Server {
-    /// Open the store, recover every shard's WAL into its hot memtable, and hand out a server that
-    /// is ready to serve: call [`Server::start`] to launch the group-commit writers and the
-    /// background tasks.
+    /// Open a single-store server: every level, the WAL and the catalog share one store. This is
+    /// the common case and what the tests use; see [`Server::open_multi`] for per-level stores.
     pub async fn open(store: Arc<dyn ObjectStore>, cfg: Config) -> Result<Arc<Self>> {
-        // Every request of this server goes through the observer, so the profile and the counters
-        // can never be missing from a code path (including a `s3_store` the caller built itself).
-        let obs = Arc::new(ObservingObjectStore::new(store, cfg.s3_profile));
-        let store: Arc<dyn ObjectStore> = obs.clone();
+        let mut stores: HashMap<String, Arc<dyn ObjectStore>> = HashMap::new();
+        stores.insert("default".into(), store.clone());
+        for level in &cfg.levels {
+            stores.entry(level.store.clone()).or_insert_with(|| store.clone());
+        }
+        Self::open_multi(stores, cfg).await
+    }
+
+    /// Open a server over named stores: each level's blocks live on the store its [`LevelConfig`]
+    /// names; the WAL and catalog live on `levels[0]`'s store. Call [`Server::start`] to launch
+    /// the group-commit writers and the background tasks.
+    pub async fn open_multi(stores: HashMap<String, Arc<dyn ObjectStore>>, cfg: Config) -> Result<Arc<Self>> {
+        // Wrap every distinct store in an observer, so the latency profile and the counters cover
+        // every code path. Levels sharing a store name share the observer.
+        let mut observed: HashMap<String, Arc<dyn ObjectStore>> = HashMap::new();
+        let mut observers: HashMap<String, Arc<ObservingObjectStore>> = HashMap::new();
+        for (name, store) in &stores {
+            let obs = Arc::new(ObservingObjectStore::new(store.clone(), cfg.s3_profile));
+            observers.insert(name.clone(), obs.clone());
+            observed.insert(name.clone(), obs);
+        }
+
+        // Resolve each level's store. A level naming a store that is not configured is a startup
+        // error, not a silent fallback: the operator meant that bucket to exist.
+        let default_name = cfg.store_name(0).to_string();
+        let default = observed
+            .get(&default_name)
+            .cloned()
+            .ok_or_else(|| Error::BadRequest(format!("store '{default_name}' for L0 is not configured")))?;
+        let mut by_level = Vec::with_capacity(cfg.levels.len());
+        let mut names = Vec::with_capacity(cfg.levels.len());
+        for level in 0..cfg.compact_levels() {
+            let name = cfg.store_name(level).to_string();
+            let store = observed
+                .get(&name)
+                .cloned()
+                .ok_or_else(|| Error::BadRequest(format!("store '{name}' for L{level} is not configured")))?;
+            by_level.push(store);
+            names.push(name);
+        }
+        let router = StoreRouter { by_level, names, default: default.clone(), default_name: default_name.clone() };
+        let obs = observers.get(&default_name).cloned().expect("default store has an observer");
+
         let catalog: Arc<dyn BlockCatalog> =
-            Arc::new(S3ManifestCatalog::new(store.clone(), &cfg.prefix, Duration::from_millis(cfg.catalog_cache_ms)));
+            Arc::new(S3ManifestCatalog::new(default.clone(), &cfg.prefix, Duration::from_millis(cfg.catalog_cache_ms)));
         let blocks = catalog.list_blocks().await?;
         let next_id = blocks.iter().map(|b| b.id + 1).max().unwrap_or(1);
         let shard_count = cfg.wal_shards.max(1);
@@ -245,7 +357,7 @@ impl Server {
         // Crash recovery: replay every fragment no flush has covered yet, one shard per task, so a
         // restart costs the slowest shard's replay rather than the sum of all of them.
         let recovered = futures::future::try_join_all((0..shard_count).map(|shard| {
-            let store = store.clone();
+            let store = default.clone();
             let prefix = cfg.prefix.clone();
             async move {
                 let mut wal = Wal::open(store, &prefix, shard).await?;
@@ -286,10 +398,11 @@ impl Server {
                 shards.len()
             );
         }
-        let compact_levels = cfg.compact_levels;
+        let compact_levels = cfg.compact_levels();
         Ok(Arc::new(Self {
             cfg,
-            store,
+            stores: router,
+            named_stores: observed,
             obs,
             catalog,
             shards,
@@ -448,7 +561,9 @@ impl Server {
             (snapshot, seq, self.next_id.fetch_add(1, Ordering::Relaxed))
         };
         let path = Path::from(format!("{}/blocks/L0-{id}-{}.tmb", self.cfg.prefix, now_unix_ns()));
-        let entry = match write_block(self.store.as_ref(), &path, 0, id, &snapshot.refs()).await {
+        let l0_store = self.stores.for_level(0);
+        let l0_name = self.stores.name_for_level(0);
+        let entry = match write_block(l0_store.as_ref(), l0_name, &path, 0, id, &snapshot.refs()).await {
             Ok(entry) => entry,
             Err(e) => {
                 self.abort_flush(shard, &snapshot).await;
@@ -457,7 +572,7 @@ impl Server {
         };
         if let Err(e) = self.catalog.register_block(entry.clone()).await {
             self.abort_flush(shard, &snapshot).await;
-            let _ = self.store.delete(&path).await;
+            let _ = l0_store.delete(&path).await;
             return Err(e);
         }
         {
@@ -495,17 +610,19 @@ impl Server {
 
     // ---- compaction -------------------------------------------------------------------------
 
-    /// Compact every level that has at least `min_fanin` blocks, from L0 up to the second-highest
-    /// level. The top level (`compact_levels - 1`) is never compacted.
+    /// Compact every level that has reached its configured fanin, from L0 up to the second-highest
+    /// level. The top level is never compacted.
     ///
-    /// The manual `POST /-/compact` passes `2`, so one call drains all levels of what the periodic
-    /// loop left behind; the background loop uses `--compact-fanin`. One call compacts at most one
-    /// group per level, so a level with many blocks catches up one group at a time.
-    pub async fn compact(&self, min_fanin: usize) -> Result<Vec<BlockEntry>> {
+    /// `fanin_override` replaces every level's configured fanin for this call: the manual
+    /// `POST /-/compact` passes `Some(2)` to drain all levels of what the periodic loop left
+    /// behind; the background loop passes `None` to use each level's own fanin. One call compacts
+    /// at most one group per level, so a level with many blocks catches up one group at a time.
+    pub async fn compact(&self, fanin_override: Option<usize>) -> Result<Vec<BlockEntry>> {
         let mut written = Vec::new();
         // Bottom-up: L0→L1 frees L0 blocks, then L1→L2 can use the L1 blocks just produced, etc.
-        for level in 0..self.cfg.compact_levels.saturating_sub(1) {
-            if let Some(entry) = self.compact_level(level, min_fanin.max(2)).await? {
+        for level in 0..self.cfg.compact_levels().saturating_sub(1) {
+            let fanin = fanin_override.unwrap_or_else(|| self.cfg.fanin(level)).max(2);
+            if let Some(entry) = self.compact_level(level, fanin).await? {
                 written.push(entry);
             }
         }
@@ -539,10 +656,12 @@ impl Server {
         let series = into_series(points);
         let out_level = level + 1;
         let path = Path::from(format!("{}/blocks/L{out_level}-{id}-{}.tmb", self.cfg.prefix, now_unix_ns()));
-        let entry = write_block(self.store.as_ref(), &path, out_level, id, &series_refs(&series)).await?;
+        let out_store = self.stores.for_level(out_level);
+        let out_name = self.stores.name_for_level(out_level);
+        let entry = write_block(out_store.as_ref(), out_name, &path, out_level, id, &series_refs(&series)).await?;
         let ids: Vec<u64> = sources.iter().map(|b| b.id).collect();
         if let Err(e) = self.catalog.swap_compacted(&ids, entry.clone()).await {
-            let _ = self.store.delete(&path).await;
+            let _ = out_store.delete(&path).await;
             return Err(e);
         }
         {
@@ -564,7 +683,8 @@ impl Server {
         // scan-length pause in the query path once per compaction.
         drop(self.scanning.write().await);
         for block in &sources {
-            let _ = self.store.delete(&Path::from(block.path.clone())).await;
+            let store = self.store_for_block(block);
+            let _ = store.delete(&Path::from(block.path.clone())).await;
         }
         self.stats.compactions.fetch_add(1, Ordering::Relaxed);
         let out_level = (level + 1) as usize;
@@ -576,13 +696,23 @@ impl Server {
         Ok(Some(entry))
     }
 
+    /// Resolve the store a catalog entry lives on: its recorded `store` name when set (blocks
+    /// written with per-level stores), else the store its `level` maps to (older blocks).
+    fn store_for_block(&self, block: &BlockEntry) -> Arc<dyn ObjectStore> {
+        if !block.store.is_empty() {
+            if let Some(s) = self.named_stores.get(&block.store) {
+                return s.clone();
+            }
+        }
+        self.stores.for_level(block.level).clone()
+    }
+
     async fn reader(&self, block: &BlockEntry) -> Result<Arc<BlockReader>> {
         if let Some(reader) = self.readers.lock().await.get(&block.id) {
             return Ok(reader.clone());
         }
-        let reader = Arc::new(
-            BlockReader::open(self.store.clone(), Path::from(block.path.clone()), ReadOptions::default()).await?,
-        );
+        let store = self.store_for_block(block);
+        let reader = Arc::new(BlockReader::open(store, Path::from(block.path.clone()), ReadOptions::default()).await?);
         self.readers.lock().await.insert(block.id, reader.clone());
         Ok(reader)
     }
@@ -784,11 +914,23 @@ impl Server {
     }
 
     /// Range PromQL evaluation over every live `.tmb` block.
-    pub async fn promql_range(&self, expr: &str, start_ns: i64, end_ns: i64, step_ns: i64) -> Result<(Vec<PromSeries>, QueryTrace)> {
+    pub async fn promql_range(
+        &self,
+        expr: &str,
+        start_ns: i64,
+        end_ns: i64,
+        step_ns: i64,
+    ) -> Result<(Vec<PromSeries>, QueryTrace)> {
         self.promql(expr, start_ns, end_ns, Some(step_ns)).await
     }
 
-    async fn promql(&self, expr: &str, start_ns: i64, end_ns: i64, step_ns: Option<i64>) -> Result<(Vec<PromSeries>, QueryTrace)> {
+    async fn promql(
+        &self,
+        expr: &str,
+        start_ns: i64,
+        end_ns: i64,
+        step_ns: Option<i64>,
+    ) -> Result<(Vec<PromSeries>, QueryTrace)> {
         let mut attempt = 0;
         let id = self.queries.next_id();
         let started = Instant::now();
@@ -877,7 +1019,12 @@ impl Server {
             let reader = self.reader(block).await?;
             let open_ms = ms(reader_started.elapsed());
             if open_ms > 1.0 {
-                tracing::debug!(block_id = block.id, level = block.level, open_ms = round(open_ms), "block reader open");
+                tracing::debug!(
+                    block_id = block.id,
+                    level = block.level,
+                    open_ms = round(open_ms),
+                    "block reader open"
+                );
             }
             Ok::<_, Error>(reader)
         }))
@@ -945,7 +1092,7 @@ impl Server {
                 "id": b.id, "level": b.level, "num_series": b.num_series,
                 "num_samples": b.num_samples, "metrics": b.metrics.len(),
             })).collect::<Vec<_>>(),
-            "blocks_by_level": (0..self.cfg.compact_levels).map(|l| {
+            "blocks_by_level": (0..self.cfg.compact_levels()).map(|l| {
                 blocks.iter().filter(|b| b.level == l).count()
             }).collect::<Vec<_>>(),
             "wal_shards": self.shards.len(),
@@ -997,7 +1144,10 @@ impl Server {
 
         out.push_str("# TYPE tmb_blocks_written_total counter\n");
         for (level, counter) in self.stats.blocks_written.iter().enumerate() {
-            out.push_str(&format!("tmb_blocks_written_total{{level=\"{level}\"}} {}\n", counter.load(Ordering::Relaxed)));
+            out.push_str(&format!(
+                "tmb_blocks_written_total{{level=\"{level}\"}} {}\n",
+                counter.load(Ordering::Relaxed)
+            ));
         }
 
         // WAL counters
@@ -1034,7 +1184,7 @@ impl Server {
         // Per-level block sample/series totals
         let empty = Vec::new();
         let blocks = s["blocks"].as_array().unwrap_or(&empty);
-        for level in 0..self.cfg.compact_levels {
+        for level in 0..self.cfg.compact_levels() {
             let mut total_samples = 0u64;
             let mut total_series = 0u64;
             let mut total_metrics = 0u64;
@@ -1059,7 +1209,10 @@ impl Server {
         out.push_str("# TYPE tmb_wal_next_seq gauge\n");
         out.push_str(&format!("tmb_wal_next_seq {}\n", wal["next_seq"].as_u64().unwrap_or(0)));
         out.push_str("# TYPE tmb_wal_compacted_through_seq gauge\n");
-        out.push_str(&format!("tmb_wal_compacted_through_seq {}\n", wal["compacted_through_seq"].as_u64().unwrap_or(0)));
+        out.push_str(&format!(
+            "tmb_wal_compacted_through_seq {}\n",
+            wal["compacted_through_seq"].as_u64().unwrap_or(0)
+        ));
         out.push_str("# TYPE tmb_wal_shards gauge\n");
         out.push_str(&format!("tmb_wal_shards {}\n", s["wal_shards"].as_u64().unwrap_or(0)));
 
@@ -1157,7 +1310,7 @@ async fn compact_loop(server: Arc<Server>) {
     let period = Duration::from_secs(server.cfg.compact_interval_s.max(1));
     loop {
         tokio::time::sleep(period).await;
-        if let Err(e) = server.compact(server.cfg.compact_fanin).await {
+        if let Err(e) = server.compact(None).await {
             eprintln!("tmb-server: periodic compaction failed: {e}");
         }
     }
@@ -1334,7 +1487,7 @@ mod tests {
         let scan = server.scanning.read().await; // a Remote Read that listed before the swap
         let compactor = {
             let server = server.clone();
-            tokio::spawn(async move { server.compact(2).await.map(|written| written.len()) })
+            tokio::spawn(async move { server.compact(Some(2)).await.map(|written| written.len()) })
         };
         tokio::time::sleep(Duration::from_millis(200)).await;
         assert!(!compactor.is_finished(), "the compaction deleted blocks while a scan could still open them");
@@ -1381,5 +1534,64 @@ mod tests {
             total += st.hot.samples;
         }
         assert_eq!(total, 64, "every sample landed in exactly one shard");
+    }
+
+    /// List the block object paths of a store under the server prefix, sorted.
+    async fn block_paths(store: &Arc<dyn ObjectStore>) -> Vec<String> {
+        let mut paths: Vec<String> = store
+            .list(Some(&Path::from("tmb-server/blocks")))
+            .filter_map(|r| async move { r.ok().map(|m| m.location.to_string()) })
+            .collect()
+            .await;
+        paths.sort();
+        paths
+    }
+
+    /// Per-level stores: L0+L1 land on one store, L2 on another, and queries read across both.
+    #[tokio::test]
+    async fn per_level_stores_route_blocks_to_their_own_store() {
+        let zonal: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let regional: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let mut stores: HashMap<String, Arc<dyn ObjectStore>> = HashMap::new();
+        stores.insert("zonal".into(), zonal.clone());
+        stores.insert("regional".into(), regional.clone());
+        let cfg = Config {
+            levels: vec![
+                LevelConfig { fanin: 2, store: "zonal".into() },
+                LevelConfig { fanin: 2, store: "zonal".into() },
+                LevelConfig { fanin: 4, store: "regional".into() },
+            ],
+            flush_interval_s: 3600,
+            compact_interval_s: 3600,
+            ..Config::default()
+        };
+        let server = Server::open_multi(stores, cfg).await.unwrap();
+        server.start().await;
+
+        // Four flushes -> four L0 blocks on zonal. Each compact() call merges one fanin group per
+        // level, bottom-up: call 1 takes L0 4→2 + L1 0→1, call 2 takes L0 2→0 + L1 2→0 + L2 0→1.
+        for value in [1.0f64, 2.0, 3.0, 4.0] {
+            let (labels, _) = batch(value).remove(0);
+            server.write(vec![(labels, vec![Sample { timestamp_ns: 1_000_000, value }])]).await.unwrap();
+            server.flush().await.unwrap();
+        }
+        server.compact(Some(2)).await.unwrap();
+        server.compact(Some(2)).await.unwrap();
+
+        let zonal_blocks = block_paths(&zonal).await;
+        let regional_blocks = block_paths(&regional).await;
+        // L0 and L1 were compacted away; the single L2 block lives on regional, not zonal.
+        assert!(!zonal_blocks.iter().any(|p| p.contains("/L2-")), "L2 must not be on zonal: {zonal_blocks:?}");
+        assert_eq!(
+            regional_blocks.iter().filter(|p| p.contains("/L2-")).count(),
+            1,
+            "L2 block lands on regional: {regional_blocks:?}"
+        );
+        // WAL and catalog stay on the L0 store (zonal).
+        assert!(zonal.list(Some(&Path::from("tmb-server/wal"))).next().await.is_some(), "WAL on zonal");
+
+        // The data is still readable across both stores.
+        let points = points_of(&server).await;
+        assert_eq!(points.len(), 1, "one series readable across stores");
     }
 }

@@ -14,7 +14,7 @@ pub mod wal;
 
 pub use catalog::{BlockCatalog, BlockEntry, S3ManifestCatalog};
 pub use metrics::{ObservingObjectStore, QueryTrace, S3Profile};
-pub use server::{s3_store, Config, Server};
+pub use server::{s3_store, Config, LevelConfig, Server, StoreConfig};
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {

@@ -1,7 +1,9 @@
 //! `tmb-server` binary: S3 WAL + `.tmb` blocks behind Prometheus Remote Write/Read.
 
+use std::collections::HashMap;
+
 use clap::Parser;
-use tmb_server::{http, s3_store, Config, S3Profile, Server};
+use tmb_server::{http, s3_store, Config, LevelConfig, S3Profile, Server, StoreConfig};
 use tracing_subscriber::fmt::format::FmtSpan;
 use tracing_subscriber::EnvFilter;
 
@@ -12,7 +14,8 @@ struct Args {
     /// `127.0.0.1:9099`.
     #[arg(long, env = "TMB_LISTEN", default_value = "")]
     listen: String,
-    /// S3 endpoint (e.g. http://127.0.0.1:7070).
+    /// S3 endpoint of the default store (e.g. http://127.0.0.1:7070). Backs the WAL, catalog and
+    /// any level not reassigned via `--level-stores`.
     #[arg(long, env = "TMB_S3_ENDPOINT", default_value = "http://127.0.0.1:7070")]
     endpoint: String,
     #[arg(long, env = "TMB_S3_BUCKET", default_value = "tmb-bench")]
@@ -23,6 +26,10 @@ struct Args {
     /// S3 secret key.
     #[arg(long, env = "AWS_SECRET_ACCESS_KEY", default_value = "tmbsecret123")]
     secret_key: String,
+    /// Additional named stores, `name=endpoint,bucket,access_key,secret_key` separated by `;`.
+    /// Levels reference them via `--level-stores`.
+    #[arg(long, env = "TMB_STORES", value_delimiter = ';')]
+    stores: Vec<String>,
     /// Key prefix of the WAL, cursor and blocks.
     #[arg(long, default_value = "tmb-server")]
     prefix: String,
@@ -45,7 +52,7 @@ struct Args {
     /// ... or as soon as it holds this many samples.
     #[arg(long, default_value_t = 250_000)]
     flush_max_samples: usize,
-    /// Blocks merged per compaction at each level.
+    /// Default blocks merged per compaction at each level (overridden per level by `--level-fanins`).
     #[arg(long, env = "TMB_COMPACT_FANIN", default_value_t = 4)]
     compact_fanin: usize,
     #[arg(long, env = "TMB_COMPACT_INTERVAL_S", default_value_t = 60)]
@@ -54,6 +61,13 @@ struct Args {
     /// Default 3 = L0→L1→L2. Set to 4 for L0→L1→L2→L3, etc.
     #[arg(long, env = "TMB_COMPACT_LEVELS", default_value_t = 3)]
     compact_levels: u8,
+    /// Per-level fanin, comma-separated (e.g. `10,10,4`). Overrides `--compact-fanin` per level.
+    #[arg(long, env = "TMB_LEVEL_FANINS", value_delimiter = ',')]
+    level_fanins: Vec<usize>,
+    /// Per-level store name, comma-separated (e.g. `default,default,regional`). Each name must be
+    /// `default` or one of the `--stores` entries.
+    #[arg(long, env = "TMB_LEVEL_STORES", value_delimiter = ',')]
+    level_stores: Vec<String>,
     /// Simulated S3 latency: `local` (raw loopback), `zonal` (3 ms + 250 MiB/s) or `regional`
     /// (25 ms + 100 MiB/s).
     #[arg(long, default_value = "local")]
@@ -69,27 +83,76 @@ struct Args {
     write_token: Option<String>,
 }
 
-impl From<Args> for Config {
-    fn from(a: Args) -> Self {
-        Self {
-            listen: a.listen,
-            endpoint: a.endpoint,
-            bucket: a.bucket,
-            prefix: a.prefix,
-            wal_interval_ms: a.wal_interval_ms,
-            wal_shards: a.wal_shards,
-            wal_max_bytes: a.wal_max_bytes,
-            sync_wal: a.sync_wal,
-            flush_interval_s: a.flush_interval_s,
-            flush_max_samples: a.flush_max_samples,
-            compact_fanin: a.compact_fanin,
-            compact_interval_s: a.compact_interval_s,
-            compact_levels: a.compact_levels,
-            s3_profile: a.s3_profile,
-            catalog_cache_ms: a.catalog_cache_ms,
-            read_token: a.read_token,
-            write_token: a.write_token,
+/// Parse one `--stores` entry: `name=endpoint,bucket,access_key,secret_key`.
+fn parse_store(entry: &str) -> Result<(String, StoreConfig), String> {
+    let (name, rest) = entry
+        .split_once('=')
+        .ok_or_else(|| format!("store '{entry}': expected name=endpoint,bucket,access_key,secret_key"))?;
+    let parts: Vec<&str> = rest.split(',').collect();
+    if parts.len() != 4 {
+        return Err(format!(
+            "store '{name}': expected endpoint,bucket,access_key,secret_key, got {} fields",
+            parts.len()
+        ));
+    }
+    Ok((
+        name.to_string(),
+        StoreConfig {
+            endpoint: parts[0].to_string(),
+            bucket: parts[1].to_string(),
+            access_key: parts[2].to_string(),
+            secret_key: parts[3].to_string(),
+        },
+    ))
+}
+
+impl Args {
+    fn build_config(&self) -> Result<Config, String> {
+        let mut stores = HashMap::new();
+        stores.insert(
+            "default".into(),
+            StoreConfig {
+                endpoint: self.endpoint.clone(),
+                bucket: self.bucket.clone(),
+                access_key: self.access_key.clone(),
+                secret_key: self.secret_key.clone(),
+            },
+        );
+        for entry in &self.stores {
+            let (name, cfg) = parse_store(entry)?;
+            stores.insert(name, cfg);
         }
+
+        let n = self.compact_levels as usize;
+        let levels: Vec<LevelConfig> = (0..n)
+            .map(|i| LevelConfig {
+                fanin: self.level_fanins.get(i).copied().unwrap_or(self.compact_fanin),
+                store: self.level_stores.get(i).cloned().unwrap_or_else(|| "default".into()),
+            })
+            .collect();
+        for (i, level) in levels.iter().enumerate() {
+            if !stores.contains_key(&level.store) {
+                return Err(format!("L{i} names store '{}' which is not configured", level.store));
+            }
+        }
+
+        Ok(Config {
+            listen: self.listen.clone(),
+            stores,
+            levels,
+            prefix: self.prefix.clone(),
+            wal_interval_ms: self.wal_interval_ms,
+            wal_shards: self.wal_shards,
+            wal_max_bytes: self.wal_max_bytes,
+            sync_wal: self.sync_wal,
+            flush_interval_s: self.flush_interval_s,
+            flush_max_samples: self.flush_max_samples,
+            compact_interval_s: self.compact_interval_s,
+            s3_profile: self.s3_profile,
+            catalog_cache_ms: self.catalog_cache_ms,
+            read_token: self.read_token.clone(),
+            write_token: self.write_token.clone(),
+        })
     }
 }
 
@@ -110,14 +173,22 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .with_writer(std::io::stderr)
         .init();
 
-    let store = s3_store(&args.endpoint, &args.bucket, &args.access_key, &args.secret_key)?;
-    let cfg: Config = args.into();
-    let server = Server::open(store, cfg.clone()).await?;
+    let cfg = args.build_config().map_err(|e| format!("invalid configuration: {e}"))?;
+
+    // Build one S3 client per named store.
+    let mut stores: HashMap<String, std::sync::Arc<dyn object_store::ObjectStore>> = HashMap::new();
+    for (name, sc) in &cfg.stores {
+        stores.insert(name.clone(), s3_store(&sc.endpoint, &sc.bucket, &sc.access_key, &sc.secret_key)?);
+    }
+
+    let server = Server::open_multi(stores, cfg.clone()).await?;
     server.start().await;
     let listener = tokio::net::TcpListener::bind(&cfg.listen).await?;
+    let store_desc =
+        cfg.levels.iter().enumerate().map(|(i, l)| format!("L{i}={}", l.store)).collect::<Vec<_>>().join(",");
     eprintln!(
-        "tmb-server listening on http://{} (s3 {}/{}, prefix {}, profile {})",
-        cfg.listen, cfg.endpoint, cfg.bucket, cfg.prefix, cfg.s3_profile
+        "tmb-server listening on http://{} (stores {}, prefix {}, profile {})",
+        cfg.listen, store_desc, cfg.prefix, cfg.s3_profile
     );
     axum::serve(listener, http::router(server))
         .with_graceful_shutdown(async {

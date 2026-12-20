@@ -31,6 +31,43 @@ const LOOKBACK_NS: i64 = 300_000_000_000;
 const STALE_NAN_BITS: u64 = 0x7ff0_0000_0000_0002;
 const NS_PER_SEC: f64 = 1e9;
 
+/// Maximum lookback a PromQL expression needs before its evaluation timestamp.
+///
+/// Walks the AST for range selectors (`[5m]`), subqueries, and `offset` modifiers, returning
+/// the largest lookback in nanoseconds. Includes the default instant-selector [`LOOKBACK_NS`]
+/// so bare selectors are covered. Used by the server to pre-filter blocks before opening
+/// readers, avoiding S3 GETs for blocks that cannot contain relevant data.
+pub fn max_lookback_ns(expr: &str) -> i64 {
+    let ast = match parser::parse(expr) {
+        Ok(ast) => ast,
+        Err(_) => return LOOKBACK_NS,
+    };
+    LOOKBACK_NS.max(expr_lookback_ns(&ast))
+}
+
+fn expr_lookback_ns(expr: &Expr) -> i64 {
+    match expr {
+        Expr::NumberLiteral(_) | Expr::StringLiteral(_) => 0,
+        Expr::Paren(p) => expr_lookback_ns(&p.expr),
+        Expr::Unary(u) => expr_lookback_ns(&u.expr),
+        Expr::VectorSelector(vs) => offset_ns(vs.offset.as_ref()).unwrap_or(0).max(0),
+        Expr::MatrixSelector(ms) => {
+            let range = duration_ns(ms.range).unwrap_or(0);
+            let offset = offset_ns(ms.vs.offset.as_ref()).unwrap_or(0).max(0);
+            range + offset
+        }
+        Expr::Aggregate(a) => expr_lookback_ns(&a.expr),
+        Expr::Binary(b) => expr_lookback_ns(&b.lhs).max(expr_lookback_ns(&b.rhs)),
+        Expr::Call(c) => c.args.args.iter().map(|a| expr_lookback_ns(a)).max().unwrap_or(0),
+        Expr::Subquery(s) => {
+            let range = duration_ns(s.range).unwrap_or(0);
+            let offset = offset_ns(s.offset.as_ref()).unwrap_or(0).max(0);
+            range + offset + expr_lookback_ns(&s.expr)
+        }
+        Expr::Extension(_) => 0,
+    }
+}
+
 static NEXT_AGG_TABLE: AtomicU64 = AtomicU64::new(0);
 
 fn is_stale(v: f64) -> bool {

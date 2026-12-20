@@ -851,7 +851,25 @@ impl Server {
     ) -> Result<(Vec<PromSeries>, u64, f64)> {
         let scanning = self.scanning.read().await;
         let catalog_started = Instant::now();
-        let blocks = self.catalog.list_blocks().await?;
+        // Only open readers for blocks that can contain data the expression needs. The lookback
+        // covers range selectors ([5m]), offsets, and the default instant-selector window, so a
+        // "last 5m" query never pays S3 GETs for blocks holding weeks-old data.
+        let lookback_ns = tmb_promql::max_lookback_ns(expr);
+        let min_ts_ns = start_ns.saturating_sub(lookback_ns);
+        let all_blocks = self.catalog.list_blocks().await?;
+        let total_blocks = all_blocks.len();
+        let blocks: Vec<_> = all_blocks
+            .into_iter()
+            .filter(|b| b.overlaps(min_ts_ns, end_ns, None))
+            .collect();
+        if blocks.len() < total_blocks {
+            tracing::debug!(
+                matching = blocks.len(),
+                total = total_blocks,
+                lookback_ms = lookback_ns / 1_000_000,
+                "promql block pre-filter"
+            );
+        }
         let mut readers = Vec::with_capacity(blocks.len());
         for block in &blocks {
             let reader_started = Instant::now();

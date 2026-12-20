@@ -41,7 +41,7 @@ impl Default for ReadOptions {
             tail_prefetch_bytes: 65_536,
             coalesce_gap_bytes: 65_536,
             coalesce_max_bytes: 8 * 1024 * 1024,
-            max_concurrent_gets: 8,
+            max_concurrent_gets: 32,
         }
     }
 }

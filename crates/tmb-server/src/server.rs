@@ -26,7 +26,7 @@ use crate::{Error, Result};
 
 /// Blocks scanned at once: enough to overlap their S3 waits, few enough to keep the S3 client (and
 /// the 16-vCPU box these runs use) busy without a thundering herd of range GETs.
-const SCAN_CONCURRENCY: usize = 8;
+const SCAN_CONCURRENCY: usize = 32;
 /// Query traces kept for `GET /-/queries`.
 const QUERY_LOG_CAPACITY: usize = 1000;
 /// Attempts at one Remote Read before a missing block becomes an error: one re-plan, plus enough
@@ -870,16 +870,18 @@ impl Server {
                 "promql block pre-filter"
             );
         }
-        let mut readers = Vec::with_capacity(blocks.len());
-        for block in &blocks {
+        // Open readers concurrently: each open is one S3 suffix GET, so sequential opens
+        // serialize N × latency while parallel opens pay ~1× latency for the slowest block.
+        let readers: Vec<_> = futures::future::try_join_all(blocks.iter().map(|block| async move {
             let reader_started = Instant::now();
             let reader = self.reader(block).await?;
             let open_ms = ms(reader_started.elapsed());
             if open_ms > 1.0 {
                 tracing::debug!(block_id = block.id, level = block.level, open_ms = round(open_ms), "block reader open");
             }
-            readers.push(reader);
-        }
+            Ok::<_, Error>(reader)
+        }))
+        .await?;
         let catalog_ms = ms(catalog_started.elapsed());
         let blocks_scanned = readers.len() as u64;
         let eval_started = Instant::now();

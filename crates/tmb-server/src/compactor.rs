@@ -7,7 +7,6 @@
 //! lookup and one vector extend, with no descriptor clone at all.
 
 use std::collections::{BTreeMap, HashMap};
-use std::sync::Arc;
 
 use arrow::array::{
     Array, AsArray, DictionaryArray, Float64Array, Int32Array, ListArray, TimestampNanosecondArray, UInt64Array,
@@ -567,10 +566,6 @@ pub fn into_series(points: PointMap) -> Vec<OwnedSeries> {
 pub fn series_refs(series: &[OwnedSeries]) -> Vec<SeriesRef<'_>> {
     series.iter().map(|(d, s)| (d, s)).collect()
 }
-
-/// `Arc<BlockReader>` cache: opening a block costs one suffix GET, so the query path keeps blocks
-/// open until compaction replaces them.
-pub type ReaderCache = std::collections::HashMap<u64, Arc<BlockReader>>;
 
 #[cfg(test)]
 mod tests {

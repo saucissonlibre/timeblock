@@ -19,7 +19,7 @@ use crate::compactor::{
     all_series_query, descriptor, hash_labels, into_series, read_block_into, series_refs, write_block, Labels,
     MemTable, PointMap, PointSeries, ReaderCache, SeriesKey, SeriesSamples,
 };
-use crate::metrics::{self, ms, ObservingObjectStore, QueryLog, QueryTrace, S3Profile};
+use crate::metrics::{self, ms, round, ObservingObjectStore, QueryLog, QueryTrace, S3Profile};
 use crate::proto::{CompiledQuery, Label, Query, QueryResult, ReadResponse, SampleProto, TimeSeries};
 use crate::wal::{self, Wal};
 use crate::{Error, Result};
@@ -779,16 +779,16 @@ impl Server {
     // ---- PromQL HTTP API --------------------------------------------------------------------
 
     /// Instant PromQL evaluation over every live `.tmb` block.
-    pub async fn promql_instant(&self, expr: &str, ts_ns: i64) -> Result<Vec<PromSeries>> {
+    pub async fn promql_instant(&self, expr: &str, ts_ns: i64) -> Result<(Vec<PromSeries>, QueryTrace)> {
         self.promql(expr, ts_ns, ts_ns, None).await
     }
 
     /// Range PromQL evaluation over every live `.tmb` block.
-    pub async fn promql_range(&self, expr: &str, start_ns: i64, end_ns: i64, step_ns: i64) -> Result<Vec<PromSeries>> {
+    pub async fn promql_range(&self, expr: &str, start_ns: i64, end_ns: i64, step_ns: i64) -> Result<(Vec<PromSeries>, QueryTrace)> {
         self.promql(expr, start_ns, end_ns, Some(step_ns)).await
     }
 
-    async fn promql(&self, expr: &str, start_ns: i64, end_ns: i64, step_ns: Option<i64>) -> Result<Vec<PromSeries>> {
+    async fn promql(&self, expr: &str, start_ns: i64, end_ns: i64, step_ns: Option<i64>) -> Result<(Vec<PromSeries>, QueryTrace)> {
         let mut attempt = 0;
         let id = self.queries.next_id();
         let started = Instant::now();
@@ -797,21 +797,21 @@ impl Server {
             let (answer, io) = metrics::scope(self.promql_once(expr, start_ns, end_ns, step_ns)).await;
             match answer {
                 Err(e) if is_missing_object(&e) && attempt < QUERY_ATTEMPTS => attempt += 1,
-                Ok((series, blocks)) => {
+                Ok((series, blocks, catalog_ms)) => {
                     let (gets1, bytes1, micros1) = metrics::global_get_counters();
                     let total_ms = ms(started.elapsed());
                     let samples_returned: u64 = series.iter().map(|s| s.samples.len() as u64).sum();
                     let s3_gets = gets1.saturating_sub(gets0).max(io.gets);
                     let s3_bytes = bytes1.saturating_sub(bytes0).max(io.bytes);
                     let s3_io_ms = ((micros1.saturating_sub(micros0)) as f64 / 1e3).max(io.io_ms);
-                    self.queries.push(QueryTrace {
+                    let trace = QueryTrace {
                         id,
                         query_matchers: expr.to_string(),
                         min_ts_ms: start_ns / 1_000_000,
                         max_ts_ms: end_ns / 1_000_000,
                         time_range_ms: (end_ns - start_ns) / 1_000_000,
-                        catalog_ms: 0.0,
-                        scan_ms: total_ms,
+                        catalog_ms,
+                        scan_ms: total_ms - catalog_ms,
                         s3_io_ms,
                         merge_ms: 0.0,
                         encode_ms: 0.0,
@@ -821,8 +821,21 @@ impl Server {
                         s3_bytes,
                         series_returned: series.len() as u64,
                         samples_returned,
-                    });
-                    return Ok(series);
+                    };
+                    self.queries.push(trace.clone());
+                    // Info-level one-liner so query cost is visible in logs without scraping.
+                    tracing::info!(
+                        total_ms = round(total_ms),
+                        catalog_ms = round(catalog_ms),
+                        s3_io_ms = round(s3_io_ms),
+                        s3_gets,
+                        s3_bytes,
+                        blocks,
+                        series = series.len(),
+                        samples = samples_returned,
+                        "promql query"
+                    );
+                    return Ok((series, trace));
                 }
                 Err(e) => return Err(e),
             }
@@ -835,21 +848,32 @@ impl Server {
         start_ns: i64,
         end_ns: i64,
         step_ns: Option<i64>,
-    ) -> Result<(Vec<PromSeries>, u64)> {
+    ) -> Result<(Vec<PromSeries>, u64, f64)> {
         let scanning = self.scanning.read().await;
+        let catalog_started = Instant::now();
         let blocks = self.catalog.list_blocks().await?;
         let mut readers = Vec::with_capacity(blocks.len());
         for block in &blocks {
-            readers.push(self.reader(block).await?);
+            let reader_started = Instant::now();
+            let reader = self.reader(block).await?;
+            let open_ms = ms(reader_started.elapsed());
+            if open_ms > 1.0 {
+                tracing::debug!(block_id = block.id, level = block.level, open_ms = round(open_ms), "block reader open");
+            }
+            readers.push(reader);
         }
+        let catalog_ms = ms(catalog_started.elapsed());
         let blocks_scanned = readers.len() as u64;
+        let eval_started = Instant::now();
         let engine = PromqlEngine::new_multi(readers);
         let series = match step_ns {
             Some(step) => engine.eval_range(expr, start_ns, end_ns, step).await?,
             None => engine.eval_instant(expr, start_ns).await?,
         };
+        let eval_ms = ms(eval_started.elapsed());
+        tracing::debug!(eval_ms = round(eval_ms), blocks = blocks_scanned, "promql engine eval");
         drop(scanning);
-        Ok((series, blocks_scanned))
+        Ok((series, blocks_scanned, catalog_ms))
     }
 
     /// `GET /-/queries`.

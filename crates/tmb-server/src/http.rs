@@ -213,7 +213,7 @@ async fn queries_reset(State(server): State<Arc<Server>>) -> String {
 async fn query(State(server): State<Arc<Server>>, uri: Uri, body: Bytes) -> Response {
     server.stats.query_requests.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     match run_query(server.clone(), uri, body, false).await {
-        Ok(json) => axum::Json(json).into_response(),
+        Ok((json, trace)) => query_response(json, &trace),
         Err(e) => {
             server.stats.query_errors.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             promql_error(e)
@@ -224,12 +224,33 @@ async fn query(State(server): State<Arc<Server>>, uri: Uri, body: Bytes) -> Resp
 async fn query_range(State(server): State<Arc<Server>>, uri: Uri, body: Bytes) -> Response {
     server.stats.query_requests.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     match run_query(server.clone(), uri, body, true).await {
-        Ok(json) => axum::Json(json).into_response(),
+        Ok((json, trace)) => query_response(json, &trace),
         Err(e) => {
             server.stats.query_errors.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             promql_error(e)
         }
     }
+}
+
+/// Wrap a PromQL JSON response with `x-tmb-*` timing headers from the query trace.
+fn query_response(json: serde_json::Value, trace: &crate::metrics::QueryTrace) -> Response {
+    let mut headers = HeaderMap::new();
+    for (name, value) in [
+        ("x-tmb-total-ms", trace.total_ms),
+        ("x-tmb-catalog-ms", trace.catalog_ms),
+        ("x-tmb-scan-ms", trace.scan_ms),
+        ("x-tmb-s3-io-ms", trace.s3_io_ms),
+    ] {
+        headers.insert(HeaderName::from_static(name), HeaderValue::from_str(&format!("{value:.1}")).expect("ms"));
+    }
+    for (name, value) in [
+        ("x-tmb-s3-gets", trace.s3_gets),
+        ("x-tmb-s3-bytes", trace.s3_bytes),
+        ("x-tmb-blocks", trace.blocks_scanned),
+    ] {
+        headers.insert(HeaderName::from_static(name), HeaderValue::from(value));
+    }
+    (headers, axum::Json(json)).into_response()
 }
 
 fn promql_error(e: Error) -> Response {
@@ -250,7 +271,7 @@ fn promql_error(e: Error) -> Response {
     (status, axum::Json(body)).into_response()
 }
 
-async fn run_query(server: Arc<Server>, uri: Uri, body: Bytes, range: bool) -> Result<serde_json::Value, Error> {
+async fn run_query(server: Arc<Server>, uri: Uri, body: Bytes, range: bool) -> Result<(serde_json::Value, crate::metrics::QueryTrace), Error> {
     let mut params = HashMap::new();
     if let Some(q) = uri.query() {
         params.extend(parse_form(q));
@@ -266,15 +287,15 @@ async fn run_query(server: Arc<Server>, uri: Uri, body: Bytes, range: bool) -> R
         let start_ns = parse_time(&required(&mut params, "start")?)?;
         let end_ns = parse_time(&required(&mut params, "end")?)?;
         let step_ns = parse_step(&required(&mut params, "step")?)?;
-        let series = server.promql_range(&expr, start_ns, end_ns, step_ns).await?;
-        Ok(matrix_json(&series))
+        let (series, trace) = server.promql_range(&expr, start_ns, end_ns, step_ns).await?;
+        Ok((matrix_json(&series), trace))
     } else {
         let ts_ns = match params.remove("time") {
             Some(t) if !t.trim().is_empty() && t.trim() != "null" => parse_time(&t)?,
             _ => now_ns(),
         };
-        let series = server.promql_instant(&expr, ts_ns).await?;
-        Ok(vector_json(&series))
+        let (series, trace) = server.promql_instant(&expr, ts_ns).await?;
+        Ok((vector_json(&series), trace))
     }
 }
 

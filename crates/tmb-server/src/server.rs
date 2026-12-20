@@ -1,6 +1,7 @@
 //! `Server`: the zero-gap hot/flushing/block state, one group-commit WAL task per shard, the
 //! flusher, the L0→L1→L2 compactor, and the query path.
 
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -94,6 +95,9 @@ impl Default for Config {
     }
 }
 
+/// Rolling window of latency samples kept per compaction level.
+const COMPACTION_LATENCY_SAMPLES: usize = 256;
+
 /// Counters for `GET /-/stats` and `GET /metrics`.
 #[derive(Debug)]
 pub struct Stats {
@@ -107,6 +111,8 @@ pub struct Stats {
     pub auth_failures: AtomicU64,
     /// Blocks written per level, indexed by level (0 = L0, 1 = L1, ...).
     pub blocks_written: Vec<AtomicU64>,
+    /// Compaction duration samples (microseconds) per source level.
+    pub compaction_duration_us: Vec<std::sync::Mutex<VecDeque<u32>>>,
     pub samples_flushed: AtomicU64,
 }
 
@@ -122,8 +128,24 @@ impl Stats {
             query_errors: AtomicU64::new(0),
             auth_failures: AtomicU64::new(0),
             blocks_written: (0..levels).map(|_| AtomicU64::new(0)).collect(),
+            compaction_duration_us: (0..levels)
+                .map(|_| std::sync::Mutex::new(VecDeque::with_capacity(COMPACTION_LATENCY_SAMPLES)))
+                .collect(),
             samples_flushed: AtomicU64::new(0),
         }
+    }
+
+    /// Record one compaction's duration for the given source level.
+    pub fn record_compaction_duration(&self, level: u8, duration: Duration) {
+        let idx = level as usize;
+        if idx >= self.compaction_duration_us.len() {
+            return;
+        }
+        let mut samples = self.compaction_duration_us[idx].lock().expect("compaction latency");
+        if samples.len() == COMPACTION_LATENCY_SAMPLES {
+            samples.pop_front();
+        }
+        samples.push_back(duration.as_micros().min(u32::MAX as u128) as u32);
     }
 }
 
@@ -498,6 +520,7 @@ impl Server {
     /// the same level in parallel instead of one giant one. The `wal_shards` floor is what keeps
     /// one round of per-shard L0 flushes from taking eight compactions to drain.
     async fn compact_level(&self, level: u8, min_fanin: usize) -> Result<Option<BlockEntry>> {
+        let compaction_started = Instant::now();
         let _meta = self.meta.lock().await;
         let mut sources: Vec<BlockEntry> =
             self.catalog.list_blocks().await?.into_iter().filter(|b| b.level == level).collect();
@@ -548,6 +571,7 @@ impl Server {
         if out_level < self.stats.blocks_written.len() {
             self.stats.blocks_written[out_level].fetch_add(1, Ordering::Relaxed);
         }
+        self.stats.record_compaction_duration(level, compaction_started.elapsed());
         tracing::info!(level, blocks = ids.len(), samples = entry.num_samples, "compacted");
         Ok(Some(entry))
     }
@@ -1006,6 +1030,16 @@ impl Server {
                     out.push_str(&format!("tmb_s3_request_duration_ms{{op=\"{op}\",quantile=\"0.95\"}} {p95}\n"));
                 }
             }
+        }
+
+        // Compaction duration gauges (p50/p95 from the rolling window, per source level)
+        out.push_str("# TYPE tmb_compaction_duration_ms gauge\n");
+        for (level, samples) in self.stats.compaction_duration_us.iter().enumerate() {
+            let (p50_us, p95_us) = crate::metrics::percentile_pair(&samples.lock().expect("compaction latency"));
+            let p50_ms = crate::metrics::round(p50_us / 1e3);
+            let p95_ms = crate::metrics::round(p95_us / 1e3);
+            out.push_str(&format!("tmb_compaction_duration_ms{{level=\"{level}\",quantile=\"0.5\"}} {p50_ms}\n"));
+            out.push_str(&format!("tmb_compaction_duration_ms{{level=\"{level}\",quantile=\"0.95\"}} {p95_ms}\n"));
         }
 
         Ok(out)

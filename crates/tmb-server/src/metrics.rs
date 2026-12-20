@@ -459,7 +459,7 @@ fn rank(sorted: &[f64], q: f64) -> f64 {
     sorted[((sorted.len() - 1) as f64 * q) as usize]
 }
 
-fn percentile_pair(samples: &VecDeque<u32>) -> (f64, f64) {
+pub(crate) fn percentile_pair(samples: &VecDeque<u32>) -> (f64, f64) {
     let mut values: Vec<f64> = samples.iter().map(|&us| us as f64).collect();
     values.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
     (rank(&values, 0.50), rank(&values, 0.95))

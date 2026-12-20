@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 
 use clap::Parser;
-use tmb_server::{http, s3_store, Config, LevelConfig, S3Profile, Server, StoreConfig};
+use tmb_server::{ensure_bucket, http, s3_store, Config, LevelConfig, S3Profile, Server, StoreConfig};
 use tracing_subscriber::fmt::format::FmtSpan;
 use tracing_subscriber::EnvFilter;
 
@@ -175,9 +175,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let cfg = args.build_config().map_err(|e| format!("invalid configuration: {e}"))?;
 
-    // Build one S3 client per named store.
+    // Build one S3 client per named store, creating the bucket first when it does not exist yet.
+    let region = std::env::var("TMB_S3_REGION").unwrap_or_else(|_| "us-east-1".into());
     let mut stores: HashMap<String, std::sync::Arc<dyn object_store::ObjectStore>> = HashMap::new();
     for (name, sc) in &cfg.stores {
+        if sc.endpoint.starts_with("http://") {
+            match ensure_bucket(&sc.endpoint, &sc.bucket, &sc.access_key, &sc.secret_key, &region).await {
+                Ok(()) => eprintln!("tmb-server: bucket '{}' ready on store '{name}'", sc.bucket),
+                Err(e) => eprintln!("tmb-server: ensure_bucket on store '{name}' failed (continuing): {e}"),
+            }
+        }
         stores.insert(name.clone(), s3_store(&sc.endpoint, &sc.bucket, &sc.access_key, &sc.secret_key)?);
     }
 

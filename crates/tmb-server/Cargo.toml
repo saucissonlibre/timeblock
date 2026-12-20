@@ -33,6 +33,8 @@ snap = "1"
 flate2 = "1"
 axum = { version = "0.8", default-features = false, features = ["http1", "tokio", "json"] }
 clap = { version = "4", features = ["derive", "env"] }
+sha2.workspace = true
+hmac.workspace = true
 
 [dev-dependencies]
 # `start_paused` for the simulated-S3-latency test: exact timings, immune to CPU load.

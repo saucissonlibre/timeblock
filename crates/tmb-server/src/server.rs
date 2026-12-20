@@ -1361,6 +1361,101 @@ fn is_missing_object(e: &Error) -> bool {
     )
 }
 
+/// Create the S3 bucket if it does not exist yet, using a raw SigV4-signed `PutBucket` over
+/// plain HTTP. S3-compatible stores (RustFS, MinIO, versitygw) auto-create the bucket namespace
+/// on first PUT in some configs but not others; issuing the PutBucket explicitly is idempotent
+/// (409 BucketAlreadyOwnedByYou is treated as success). HTTPS endpoints are not supported here:
+/// callers on HTTPS are expected to have created the bucket out of band.
+pub async fn ensure_bucket(
+    endpoint: &str,
+    bucket: &str,
+    access_key: &str,
+    secret_key: &str,
+    region: &str,
+) -> Result<()> {
+    use hmac::{Hmac, Mac};
+    use sha2::{Digest, Sha256};
+
+    let base = endpoint.trim_end_matches('/');
+    let without_scheme = base
+        .strip_prefix("http://")
+        .ok_or_else(|| Error::BadRequest(format!("ensure_bucket only supports http:// endpoints, got '{endpoint}'")))?;
+    let (host, port) = match without_scheme.split_once(':') {
+        Some((h, p)) => (h.to_string(), p.parse::<u16>().unwrap_or(80)),
+        None => (without_scheme.to_string(), 80),
+    };
+    let host_header = if port == 80 { host.clone() } else { format!("{host}:{port}") };
+
+    let now = std::time::SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default();
+    let secs = now.as_secs() as i64;
+    let (amz_date, date_stamp) = {
+        // Civil-from-days algorithm to format UTC without a chrono dependency.
+        let days = secs / 86400;
+        let rem = secs % 86400;
+        let (hour, min, sec) = (rem / 3600, (rem % 3600) / 60, rem % 60);
+        let z = days + 719468;
+        let era = if z >= 0 { z } else { z - 146096 } / 146097;
+        let doe = (z - era * 146097) as u64;
+        let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+        let y = yoe as i64 + era * 400;
+        let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+        let mp = (5 * doy + 2) / 153;
+        let d = doy - (153 * mp + 2) / 5 + 1;
+        let m = if mp < 10 { mp + 3 } else { mp - 9 };
+        let year = if m <= 2 { y + 1 } else { y };
+        (format!("{year:04}{m:02}{d:02}T{hour:02}{min:02}{sec:02}Z"), format!("{year:04}{m:02}{d:02}"))
+    };
+
+    let path = format!("/{bucket}");
+    let payload_hash = "UNSIGNED-PAYLOAD";
+    let canonical_headers = format!("host:{host_header}\nx-amz-content-sha256:{payload_hash}\nx-amz-date:{amz_date}\n");
+    let signed_headers = "host;x-amz-content-sha256;x-amz-date";
+    fn hex_encode(bytes: &[u8]) -> String {
+        bytes.iter().map(|b| format!("{b:02x}")).collect()
+    }
+
+    let canonical_request = format!("PUT\n{path}\n\n{canonical_headers}\n{signed_headers}\n{payload_hash}");
+    let scope = format!("{date_stamp}/{region}/s3/aws4_request");
+    let string_to_sign =
+        format!("AWS4-HMAC-SHA256\n{amz_date}\n{scope}\n{}", hex_encode(&Sha256::digest(canonical_request.as_bytes())));
+
+    type HmacSha256 = Hmac<Sha256>;
+    let mac = |key: &[u8], msg: &str| -> Vec<u8> {
+        let mut m = <HmacSha256 as Mac>::new_from_slice(key).expect("hmac key");
+        m.update(msg.as_bytes());
+        m.finalize().into_bytes().to_vec()
+    };
+    let k_date = mac(format!("AWS4{secret_key}").as_bytes(), &date_stamp);
+    let k_region = mac(&k_date, region);
+    let k_service = mac(&k_region, "s3");
+    let k_signing = mac(&k_service, "aws4_request");
+    let signature = hex_encode(&mac(&k_signing, &string_to_sign));
+    let authorization = format!(
+        "AWS4-HMAC-SHA256 Credential={access_key}/{scope}, SignedHeaders={signed_headers}, Signature={signature}"
+    );
+
+    // Raw HTTP over TCP: enough for PutBucket on an http:// endpoint.
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let mut stream = tokio::net::TcpStream::connect((host.as_str(), port))
+        .await
+        .map_err(|e| Error::BadRequest(format!("ensure_bucket connect {host}:{port}: {e}")))?;
+    let request = format!(
+        "PUT {path} HTTP/1.1\r\nHost: {host_header}\r\nX-Amz-Date: {amz_date}\r\nX-Amz-Content-Sha256: {payload_hash}\r\nAuthorization: {authorization}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+    );
+    stream.write_all(request.as_bytes()).await.map_err(Error::Io)?;
+    let mut response = Vec::new();
+    stream.read_to_end(&mut response).await.map_err(Error::Io)?;
+    let status_line = String::from_utf8_lossy(&response);
+    let code = status_line.split_whitespace().nth(1).unwrap_or("").to_string();
+    match code.as_str() {
+        "200" | "409" => Ok(()),
+        _ => {
+            let body = status_line.chars().take(500).collect::<String>();
+            Err(Error::BadRequest(format!("ensure_bucket PUT {path} on {host_header}: HTTP {code}: {body}")))
+        }
+    }
+}
+
 /// The S3 (or S3-compatible) store, with the CAS preconditions the WAL and catalog depend on.
 pub fn s3_store(endpoint: &str, bucket: &str, access_key: &str, secret_key: &str) -> Result<Arc<dyn ObjectStore>> {
     let region = std::env::var("TMB_S3_REGION").unwrap_or_else(|_| "us-east-1".into());

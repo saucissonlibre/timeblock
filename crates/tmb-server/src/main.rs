@@ -67,6 +67,9 @@ struct Args {
     /// Bearer token required on write endpoints. Unset leaves them open.
     #[arg(long, env = "TMB_WRITE_TOKEN")]
     write_token: Option<String>,
+    /// Maximum number of open block readers cached in memory (foyer LRU eviction).
+    #[arg(long, env = "TMB_READER_CACHE_CAPACITY", default_value_t = 256)]
+    reader_cache_capacity: usize,
 }
 
 impl From<Args> for Config {
@@ -89,6 +92,7 @@ impl From<Args> for Config {
             catalog_cache_ms: a.catalog_cache_ms,
             read_token: a.read_token,
             write_token: a.write_token,
+            reader_cache_capacity: a.reader_cache_capacity,
         }
     }
 }

@@ -31,6 +31,7 @@ prost = "0.14"
 snap = "1"
 # OTLP HTTP `Content-Encoding: gzip` request bodies.
 flate2 = "1"
+foyer.workspace = true
 axum = { version = "0.8", default-features = false, features = ["http1", "tokio", "json"] }
 clap = { version = "4", features = ["derive", "env"] }
 

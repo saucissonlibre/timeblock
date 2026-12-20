@@ -14,10 +14,12 @@ use tmb_core::{BlockReader, ReadOptions, Sample, SeriesDescriptor};
 use tmb_promql::{PromSeries, PromqlEngine};
 use tokio::sync::{mpsc, oneshot, Mutex};
 
+use foyer::{Cache, CacheBuilder};
+
 use crate::catalog::{BlockCatalog, BlockEntry, S3ManifestCatalog};
 use crate::compactor::{
     all_series_query, descriptor, hash_labels, into_series, read_block_into, series_refs, write_block, Labels,
-    MemTable, PointMap, PointSeries, ReaderCache, SeriesKey, SeriesSamples,
+    MemTable, PointMap, PointSeries, SeriesKey, SeriesSamples,
 };
 use crate::metrics::{self, ms, round, ObservingObjectStore, QueryLog, QueryTrace, S3Profile};
 use crate::proto::{CompiledQuery, Label, Query, QueryResult, ReadResponse, SampleProto, TimeSeries};
@@ -69,6 +71,9 @@ pub struct Config {
     /// Bearer token required on write endpoints (`/api/v1/write`, `/v1/metrics`).
     /// `None` leaves them open.
     pub write_token: Option<String>,
+    /// Maximum number of open block readers cached in memory. Evicted least-recently-used
+    /// when exceeded. Each entry is one S3 suffix GET saved on subsequent queries.
+    pub reader_cache_capacity: usize,
 }
 
 impl Default for Config {
@@ -91,6 +96,7 @@ impl Default for Config {
             catalog_cache_ms: 1000,
             read_token: None,
             write_token: None,
+            reader_cache_capacity: 256,
         }
     }
 }
@@ -215,9 +221,10 @@ pub struct Server {
     meta: Mutex<()>,
     /// Block ids are global: the catalog is one manifest whatever shard a block came from.
     next_id: AtomicU64,
-    /// Open `Arc<BlockReader>`s: opening a block costs one suffix GET, so the query path keeps
-    /// blocks open until a compaction replaces them.
-    readers: Mutex<ReaderCache>,
+    /// Open `Arc<BlockReader>`s cached with foyer: opening a block costs one suffix GET, so the
+    /// query path keeps blocks open until a compaction replaces them or LRU eviction kicks in.
+    /// foyer's `Cache` is already concurrent — no `Mutex` needed.
+    readers: Cache<u64, Arc<BlockReader>>,
     /// Held for reading by every query from before its catalog listing until its last scan is done.
     /// A compaction waits for it (for writing) before it deletes the objects it just superseded, so a
     /// query that could still name a superseded block always finishes before the object is gone.
@@ -287,6 +294,7 @@ impl Server {
             );
         }
         let compact_levels = cfg.compact_levels;
+        let reader_cache_capacity = cfg.reader_cache_capacity;
         Ok(Arc::new(Self {
             cfg,
             store,
@@ -295,7 +303,7 @@ impl Server {
             shards,
             meta: Mutex::new(()),
             next_id: AtomicU64::new(next_id),
-            readers: Mutex::new(ReaderCache::new()),
+            readers: CacheBuilder::new(reader_cache_capacity).build(),
             scanning: tokio::sync::RwLock::new(()),
             stats: Stats::new(compact_levels),
             queries: QueryLog::new(QUERY_LOG_CAPACITY),
@@ -546,9 +554,8 @@ impl Server {
             return Err(e);
         }
         {
-            let mut readers = self.readers.lock().await;
             for id in &ids {
-                readers.remove(id);
+                self.readers.remove(id);
             }
         }
         // Superseded blocks are already unreachable through the catalog: a query that starts now sees
@@ -577,13 +584,13 @@ impl Server {
     }
 
     async fn reader(&self, block: &BlockEntry) -> Result<Arc<BlockReader>> {
-        if let Some(reader) = self.readers.lock().await.get(&block.id) {
-            return Ok(reader.clone());
+        if let Some(entry) = self.readers.get(&block.id) {
+            return Ok(entry.value().clone());
         }
         let reader = Arc::new(
             BlockReader::open(self.store.clone(), Path::from(block.path.clone()), ReadOptions::default()).await?,
         );
-        self.readers.lock().await.insert(block.id, reader.clone());
+        self.readers.insert(block.id, reader.clone());
         Ok(reader)
     }
 
@@ -1085,6 +1092,12 @@ impl Server {
             out.push_str(&format!("tmb_compaction_duration_ms{{level=\"{level}\",quantile=\"0.5\"}} {p50_ms}\n"));
             out.push_str(&format!("tmb_compaction_duration_ms{{level=\"{level}\",quantile=\"0.95\"}} {p95_ms}\n"));
         }
+
+        // Reader cache (foyer) gauges
+        out.push_str("# TYPE tmb_reader_cache_entries gauge\n");
+        out.push_str(&format!("tmb_reader_cache_entries {}\n", self.readers.entries()));
+        out.push_str("# TYPE tmb_reader_cache_capacity gauge\n");
+        out.push_str(&format!("tmb_reader_cache_capacity {}\n", self.cfg.reader_cache_capacity));
 
         Ok(out)
     }

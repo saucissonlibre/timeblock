@@ -13,6 +13,7 @@ async-trait.workspace = true
 bytes.workspace = true
 crc32c.workspace = true
 futures.workspace = true
+rayon = "1"
 regex.workspace = true
 roaring.workspace = true
 thiserror.workspace = true

@@ -4,6 +4,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
 use std::sync::Arc;
 
+use rayon::prelude::*;
+
 use arrow::array::{
     new_empty_array, ArrayRef, DictionaryArray, Float64Array, ListArray, RecordBatch, RecordBatchOptions, StringArray,
     TimestampNanosecondArray, UInt32Array, UInt64Array, UInt8Array,
@@ -409,6 +411,123 @@ fn decompress_into(dec: &mut zstd::bulk::Decompressor<'static>, data: &[u8], out
 async fn get_range(store: &dyn ObjectStore, path: &Path, r: impl Into<GetRange>) -> Result<Bytes> {
     let opts = GetOptions::new().with_range(Some(r));
     Ok(store.get_opts(path, opts).await?.bytes().await?)
+}
+
+/// Result of decoding one chunk, ready for sequential batch assembly.
+///
+/// Univariate chunks decode to parallel `ts`/`vals` arrays (the common case for metrics).
+/// Histogram chunks decode to fully-built `Row`s since their per-row logic is more complex.
+/// Both are filtered by the query time range during decode.
+enum DecodedChunk {
+    Uni { pos: u32, ts: Vec<i64>, vals: Vec<f64> },
+    Rows { pos: u32, rows: Vec<Row> },
+}
+
+/// Decode one chunk's bytes into filtered rows. Runs on a rayon worker thread; each call
+/// owns its zstd context and scratch buffers, so calls are independent.
+fn decode_chunk(
+    pos: usize,
+    e: &ChunkDirEntry,
+    b: &Bytes,
+    qmin: i64,
+    qmax: i64,
+    include_explicit: bool,
+    include_exp: bool,
+) -> Result<DecodedChunk> {
+    if crc32c::crc32c(b) != e.data_crc32c {
+        return Err(TmbError::ChecksumMismatch("chunk"));
+    }
+    let mut dec = zstd::bulk::Decompressor::new()?;
+    let mut raw_buf = Vec::new();
+    let raw: &[u8] = if e.flags & CHUNK_FLAG_ZSTD != 0 {
+        decompress_into(&mut dec, b, &mut raw_buf)?;
+        &raw_buf
+    } else {
+        b
+    };
+    let n = e.sample_count as usize;
+    let pos = pos as u32;
+
+    match e.codec {
+        CODEC_GORILLA | CODEC_VM_DECIMAL => {
+            let mut ts_buf = Vec::with_capacity(n);
+            let mut val_buf = Vec::with_capacity(n);
+            let mut int_buf = Vec::new();
+            if e.codec == CODEC_GORILLA {
+                let mut c = Cur::new(raw);
+                let ts_len = c.u32()? as usize;
+                decode_timestamps_into(c.take(ts_len)?, n, &mut ts_buf)?;
+                decode_values_into(&raw[4 + ts_len..], n, &mut val_buf)?;
+            } else {
+                decode_vm_decimal_into(raw, n, &mut ts_buf, &mut val_buf, &mut int_buf)?;
+            }
+            // Pre-filter by time range during decode; the sequential assembly then skips
+            // the per-row range check entirely.
+            let mut out_ts = Vec::with_capacity(n);
+            let mut out_vals = Vec::with_capacity(n);
+            for (&t, &v) in ts_buf.iter().zip(val_buf.iter()) {
+                if t >= qmin && t <= qmax {
+                    out_ts.push(t);
+                    out_vals.push(v);
+                }
+            }
+            Ok(DecodedChunk::Uni { pos, ts: out_ts, vals: out_vals })
+        }
+        CODEC_HISTOGRAM => {
+            let (start_ts, ts, counts, sum, min, max, bounds, bcs) = decode_histogram_chunk(raw, n)?;
+            let mut rows = Vec::with_capacity(n);
+            for i in 0..n {
+                if ts[i] < qmin || ts[i] > qmax {
+                    continue;
+                }
+                rows.push(Row {
+                    ts: ts[i],
+                    value: None,
+                    start_ts: Some(start_ts[i]),
+                    count: Some(counts[i]),
+                    sum: sum.get(i).copied().flatten(),
+                    min: min.get(i).copied().flatten(),
+                    max: max.get(i).copied().flatten(),
+                    bounds: include_explicit.then(|| bounds[i].clone()),
+                    bucket_counts: include_explicit.then(|| bcs[i].clone()),
+                    scale: None,
+                    zero_count: None,
+                    zero_threshold: None,
+                    pos: None,
+                    neg: None,
+                });
+            }
+            Ok(DecodedChunk::Rows { pos, rows })
+        }
+        CODEC_EXP_HISTOGRAM => {
+            let (start_ts, ts, counts, zero_counts, zero_thresholds, scales, sum, min, max, pos_b, neg_b) =
+                decode_exp_histogram_chunk(raw, n)?;
+            let mut rows = Vec::with_capacity(n);
+            for i in 0..n {
+                if ts[i] < qmin || ts[i] > qmax {
+                    continue;
+                }
+                rows.push(Row {
+                    ts: ts[i],
+                    value: None,
+                    start_ts: Some(start_ts[i]),
+                    count: Some(counts[i]),
+                    sum: sum.get(i).copied().flatten(),
+                    min: min.get(i).copied().flatten(),
+                    max: max.get(i).copied().flatten(),
+                    bounds: None,
+                    bucket_counts: None,
+                    scale: Some(scales[i]),
+                    zero_count: Some(zero_counts[i]),
+                    zero_threshold: Some(zero_thresholds[i]),
+                    pos: include_exp.then(|| pos_b[i].clone()),
+                    neg: include_exp.then(|| neg_b[i].clone()),
+                });
+            }
+            Ok(DecodedChunk::Rows { pos, rows })
+        }
+        _ => corrupt(format!("unknown chunk codec {:#x}", e.codec)),
+    }
 }
 
 impl BlockReader {
@@ -931,60 +1050,34 @@ impl BlockReader {
 
         let ctx = BatchCtx { metric_names: &self.metric_names, tail: &self.tail, plan };
         let (qmin, qmax) = (plan.query.min_ts_ns.unwrap_or(i64::MIN), plan.query.max_ts_ns.unwrap_or(i64::MAX));
+        let uni_fast = !plan.query.wants_histograms();
+        let include_explicit = plan.query.include_explicit;
+        let include_exp = plan.query.include_exp;
+
+        // Phase 1: decode all chunks in parallel. Each chunk is self-contained (own zstd
+        // context, own Gorilla state), so decode is embarrassingly parallel. The result
+        // preserves chunk order via collect() on the indexed parallel iterator.
+        let decoded: Vec<Result<DecodedChunk>> = chunks
+            .par_iter()
+            .zip(got.par_iter())
+            .map(|((pos, e), b)| decode_chunk(*pos, e, b, qmin, qmax, include_explicit, include_exp))
+            .collect();
+
+        // Phase 2: assemble batches sequentially in chunk order. Row ordering, limit
+        // semantics, and batch boundaries must be deterministic, so this stays single-threaded.
         let mut out = Vec::new();
         let mut rows = Rows::with_capacity(plan.batch_size);
         let mut total = 0usize;
-        // One zstd context and one set of scratch buffers for the whole slice.
-        let mut dec = zstd::bulk::Decompressor::new()?;
-        let mut raw_buf = Vec::new();
-        let (mut ts_buf, mut val_buf, mut int_buf) = (Vec::new(), Vec::new(), Vec::new());
-        // A univariate-only query never asks for histogram columns, so univariate samples can
-        // skip the 18 pushes of the full `Row`.
-        let uni_fast = !plan.query.wants_histograms();
-        'chunks: for ((pos, e), b) in chunks.iter().zip(got) {
-            if crc32c::crc32c(&b) != e.data_crc32c {
-                return Err(TmbError::ChecksumMismatch("chunk"));
-            }
-            let raw: &[u8] = if e.flags & CHUNK_FLAG_ZSTD != 0 {
-                decompress_into(&mut dec, &b, &mut raw_buf)?;
-                &raw_buf
-            } else {
-                &b
-            };
-            let n = e.sample_count as usize;
-            let emit = |r: Row, rows: &mut Rows, out: &mut Vec<RecordBatch>, total: &mut usize| -> Result<bool> {
-                if r.ts < qmin || r.ts > qmax {
-                    return Ok(false);
-                }
-                rows.push(*pos as u32, r);
-                *total += 1;
-                let flush = rows.ts.len() == plan.batch_size;
-                if flush {
-                    out.push(ctx.build(std::mem::take(rows))?);
-                }
-                Ok(*total == limit)
-            };
-            match e.codec {
-                CODEC_GORILLA | CODEC_VM_DECIMAL => {
-                    if e.codec == CODEC_GORILLA {
-                        let mut c = Cur::new(raw);
-                        let ts_len = c.u32()? as usize;
-                        decode_timestamps_into(c.take(ts_len)?, n, &mut ts_buf)?;
-                        decode_values_into(&raw[4 + ts_len..], n, &mut val_buf)?;
-                    } else {
-                        decode_vm_decimal_into(raw, n, &mut ts_buf, &mut val_buf, &mut int_buf)?;
-                    }
-                    for (&t, &v) in ts_buf.iter().zip(val_buf.iter()) {
-                        if !uni_fast {
-                            if emit(Row::uni(t, v), &mut rows, &mut out, &mut total)? {
-                                break 'chunks;
-                            }
-                            continue;
+        'chunks: for chunk in decoded {
+            let chunk = chunk?;
+            match chunk {
+                DecodedChunk::Uni { pos, ts, vals } => {
+                    for (t, v) in ts.iter().zip(vals.iter()) {
+                        if uni_fast {
+                            rows.push_uni(pos, *t, *v);
+                        } else {
+                            rows.push(pos, Row::uni(*t, *v));
                         }
-                        if t < qmin || t > qmax {
-                            continue;
-                        }
-                        rows.push_uni(*pos as u32, t, v);
                         total += 1;
                         if rows.ts.len() == plan.batch_size {
                             out.push(ctx.build(std::mem::take(&mut rows))?);
@@ -995,58 +1088,19 @@ impl BlockReader {
                         }
                     }
                 }
-                CODEC_HISTOGRAM => {
-                    let (start_ts, ts, counts, sum, min, max, bounds, bcs) = decode_histogram_chunk(raw, n)?;
-                    for i in 0..n {
-                        let keep = plan.query.include_explicit;
-                        let r = Row {
-                            ts: ts[i],
-                            value: None,
-                            start_ts: Some(start_ts[i]),
-                            count: Some(counts[i]),
-                            sum: sum.get(i).copied().flatten(),
-                            min: min.get(i).copied().flatten(),
-                            max: max.get(i).copied().flatten(),
-                            bounds: keep.then(|| bounds[i].clone()),
-                            bucket_counts: keep.then(|| bcs[i].clone()),
-                            scale: None,
-                            zero_count: None,
-                            zero_threshold: None,
-                            pos: None,
-                            neg: None,
-                        };
-                        if emit(r, &mut rows, &mut out, &mut total)? {
+                DecodedChunk::Rows { pos, rows: chunk_rows } => {
+                    for r in chunk_rows {
+                        rows.push(pos, r);
+                        total += 1;
+                        if rows.ts.len() == plan.batch_size {
+                            out.push(ctx.build(std::mem::take(&mut rows))?);
+                            rows = Rows::with_capacity(plan.batch_size);
+                        }
+                        if total == limit {
                             break 'chunks;
                         }
                     }
                 }
-                CODEC_EXP_HISTOGRAM => {
-                    let (start_ts, ts, counts, zero_counts, zero_thresholds, scales, sum, min, max, pos_b, neg_b) =
-                        decode_exp_histogram_chunk(raw, n)?;
-                    for i in 0..n {
-                        let keep = plan.query.include_exp;
-                        let r = Row {
-                            ts: ts[i],
-                            value: None,
-                            start_ts: Some(start_ts[i]),
-                            count: Some(counts[i]),
-                            sum: sum.get(i).copied().flatten(),
-                            min: min.get(i).copied().flatten(),
-                            max: max.get(i).copied().flatten(),
-                            bounds: None,
-                            bucket_counts: None,
-                            scale: Some(scales[i]),
-                            zero_count: Some(zero_counts[i]),
-                            zero_threshold: Some(zero_thresholds[i]),
-                            pos: keep.then(|| pos_b[i].clone()),
-                            neg: keep.then(|| neg_b[i].clone()),
-                        };
-                        if emit(r, &mut rows, &mut out, &mut total)? {
-                            break 'chunks;
-                        }
-                    }
-                }
-                _ => return corrupt(format!("unknown chunk codec {:#x}", e.codec)),
             }
         }
         if !rows.ts.is_empty() {

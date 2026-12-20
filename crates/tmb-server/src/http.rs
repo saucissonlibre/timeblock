@@ -40,11 +40,7 @@ pub fn router(server: Arc<Server>) -> Router {
 /// Bearer-token auth. Read endpoints check `read_token`, write endpoints check `write_token`,
 /// admin endpoints (`/-/…`) check either. When the corresponding token is `None` the endpoint
 /// is open. Health/readiness is always open so Railway can probe it.
-async fn auth(
-    State(server): State<Arc<Server>>,
-    request: axum::extract::Request,
-    next: Next,
-) -> Response {
+async fn auth(State(server): State<Arc<Server>>, request: axum::extract::Request, next: Next) -> Response {
     let path = request.uri().path();
     if path == "/-/ready" {
         return next.run(request).await;
@@ -177,7 +173,7 @@ async fn flush(State(server): State<Arc<Server>>) -> Result<String, Error> {
 async fn compact(State(server): State<Arc<Server>>) -> Result<String, Error> {
     // A manual compaction is worth doing with only two blocks per level; it drains L0→L1 and then
     // L1→L2 in the same call.
-    let written = server.compact(2).await?;
+    let written = server.compact(Some(2)).await?;
     if written.is_empty() {
         return Ok("nothing to compact\n".to_string());
     }
@@ -243,11 +239,9 @@ fn query_response(json: serde_json::Value, trace: &crate::metrics::QueryTrace) -
     ] {
         headers.insert(HeaderName::from_static(name), HeaderValue::from_str(&format!("{value:.1}")).expect("ms"));
     }
-    for (name, value) in [
-        ("x-tmb-s3-gets", trace.s3_gets),
-        ("x-tmb-s3-bytes", trace.s3_bytes),
-        ("x-tmb-blocks", trace.blocks_scanned),
-    ] {
+    for (name, value) in
+        [("x-tmb-s3-gets", trace.s3_gets), ("x-tmb-s3-bytes", trace.s3_bytes), ("x-tmb-blocks", trace.blocks_scanned)]
+    {
         headers.insert(HeaderName::from_static(name), HeaderValue::from(value));
     }
     (headers, axum::Json(json)).into_response()
@@ -271,7 +265,12 @@ fn promql_error(e: Error) -> Response {
     (status, axum::Json(body)).into_response()
 }
 
-async fn run_query(server: Arc<Server>, uri: Uri, body: Bytes, range: bool) -> Result<(serde_json::Value, crate::metrics::QueryTrace), Error> {
+async fn run_query(
+    server: Arc<Server>,
+    uri: Uri,
+    body: Bytes,
+    range: bool,
+) -> Result<(serde_json::Value, crate::metrics::QueryTrace), Error> {
     let mut params = HashMap::new();
     if let Some(q) = uri.query() {
         params.extend(parse_form(q));

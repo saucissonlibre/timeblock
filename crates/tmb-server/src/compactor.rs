@@ -347,6 +347,7 @@ pub fn metrics_of(series: &[SeriesRef<'_>]) -> Vec<String> {
 /// Write one `.tmb` v4 block and describe it for the catalog.
 pub async fn write_block(
     store: &dyn ObjectStore,
+    store_name: &str,
     path: &Path,
     level: u8,
     id: u64,
@@ -373,6 +374,7 @@ pub async fn write_block(
         id,
         path: path.to_string(),
         level,
+        store: store_name.to_string(),
         min_ts_ns,
         max_ts_ns,
         num_series: series.len() as u64,

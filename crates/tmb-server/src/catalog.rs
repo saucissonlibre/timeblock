@@ -27,6 +27,11 @@ pub struct BlockEntry {
     pub path: String,
     /// `0` = flushed (L0), `1` = compacted (L1), `2` = re-compacted (L2).
     pub level: u8,
+    /// Logical name of the store this block lives on (key into `Config::stores`).
+    /// Empty on blocks written before per-level stores existed: the read path then resolves the
+    /// store from `level` via the config.
+    #[serde(default)]
+    pub store: String,
     pub min_ts_ns: i64,
     pub max_ts_ns: i64,
     pub num_series: u64,
@@ -229,6 +234,7 @@ mod tests {
             id,
             path: format!("t/blocks/L{level}-{id}.tmb"),
             level,
+            store: String::new(),
             min_ts_ns: 0,
             max_ts_ns: 1_000,
             num_series: 1,

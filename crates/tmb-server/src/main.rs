@@ -31,7 +31,7 @@ struct Args {
     #[arg(long, env = "TMB_STORES", value_delimiter = ';')]
     stores: Vec<String>,
     /// Key prefix of the WAL, cursor and blocks.
-    #[arg(long, default_value = "tmb-server")]
+    #[arg(long, env = "TMB_PREFIX", default_value = "tmb-server")]
     prefix: String,
     /// Group-commit interval of one shard in milliseconds.
     #[arg(long, default_value_t = 500)]

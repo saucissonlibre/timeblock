@@ -1,0 +1,96 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: fmt / clippy / test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.27'
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Install native deps
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libclang-dev
+
+      - name: fmt
+        run: cargo fmt --all -- --check
+
+      - name: clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      # Debuginfo-free test profile: linking the tmb-bench test binary with full
+      # debuginfo exceeds the runner's memory.
+      - name: test
+        env:
+          CARGO_PROFILE_TEST_DEBUG: 0
+        run: cargo test --workspace
+
+      - name: Go vet
+        working-directory: prom-compliance
+        run: CGO_ENABLED=0 go vet ./...
+
+      # Harness unit tests only (no S3): pins the /-/stats wire shape against the
+      # Go client so a server-side stats refactor fails here, not in the 25-minute
+      # compliance job.
+      - name: Go harness unit tests
+        working-directory: prom-compliance
+        run: CGO_ENABLED=0 go test -count=1 ./prombench/
+
+  compliance:
+    name: CNCF PromQL compliance
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.27'
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Install native deps
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libclang-dev
+
+      - name: Start local S3 (VersityGW)
+        run: ./scripts/local-s3.sh start
+
+      - name: Build tmb-server
+        run: cargo build --release --bin tmb-server
+
+      - name: Run CNCF prometheus/compliance/promql suite
+        working-directory: prom-compliance
+        env:
+          TMB_DUMP_DIR: ${{ github.workspace }}/target/compliance-dump
+        run: CGO_ENABLED=0 go test -count=1 -v -timeout 25m ./...
+
+      - name: Upload tmb-server logs on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: compliance-dump
+          path: target/compliance-dump/
+          if-no-files-found: ignore
+
+      - name: Stop local S3
+        if: always()
+        run: ./scripts/local-s3.sh stop

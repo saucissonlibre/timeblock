@@ -803,6 +803,50 @@ impl Server {
     }
 
     async fn query_once(&self, q: &CompiledQuery) -> Result<(Vec<TimeSeries>, Phases)> {
+        let (points, mut phases) = self.query_points(q, false).await?;
+        let conversion_started = Instant::now();
+        let timeseries = points
+            .into_iter()
+            .filter_map(|(key, ps)| {
+                // Remote Read 1.0 only carries scalar (float) samples; histograms are read via
+                // PromQL `histogram_quantile` / SQL.
+                let PointSeries::Float(samples) = ps else { return None };
+                if samples.is_empty() {
+                    return None;
+                }
+                Some(TimeSeries {
+                    // Prometheus wants labels sorted by name, `__name__` in its sorted position.
+                    labels: key.labels().into_iter().map(|(name, value)| Label { name, value }).collect(),
+                    samples: samples
+                        .into_iter()
+                        .map(|(ts_ns, value)| SampleProto { value, timestamp: ts_ns / 1_000_000 })
+                        .collect(),
+                    histograms: Vec::new(),
+                })
+            })
+            .collect();
+        phases.merge_ms += ms(conversion_started.elapsed());
+        Ok((timeseries, phases))
+    }
+
+    pub async fn discover(&self, q: &CompiledQuery) -> Result<Vec<Labels>> {
+        let mut attempt = 0;
+        loop {
+            match self.query_points(q, true).await {
+                Err(e) if is_missing_object(&e) && attempt < QUERY_ATTEMPTS => attempt += 1,
+                Ok((points, _)) => {
+                    return Ok(points
+                        .into_iter()
+                        .filter(|(_, points)| !points.is_empty())
+                        .map(|(key, _)| key.labels())
+                        .collect());
+                }
+                Err(e) => return Err(e),
+            }
+        }
+    }
+
+    async fn query_points(&self, q: &CompiledQuery, include_histograms: bool) -> Result<(PointMap, Phases)> {
         let mut phases = Phases::default();
         // Snapshot the in-memory buffers of every shard first, each under its own lock: a flush
         // moves samples from `hot` to `flushing` to a new block at any moment, so taking all the
@@ -814,9 +858,9 @@ impl Server {
             for shard in &self.shards {
                 let st = shard.state.lock().await;
                 if let Some(mem) = &st.flushing {
-                    collect_memtable(mem, q, &mut flushing);
+                    collect_memtable_impl(mem, q, &mut flushing, include_histograms);
                 }
-                collect_memtable(&st.hot, q, &mut hot);
+                collect_memtable_impl(&st.hot, q, &mut hot, include_histograms);
             }
             (flushing, hot)
         };
@@ -882,28 +926,8 @@ impl Server {
         // `blocks` < `flushing` < `hot`, newest last.
         overlay(&mut points, flushing);
         overlay(&mut points, hot);
-        let timeseries = points
-            .into_iter()
-            .filter_map(|(key, ps)| {
-                // Remote Read 1.0 only carries scalar (float) samples; histograms are read via
-                // PromQL `histogram_quantile` / SQL.
-                let PointSeries::Float(samples) = ps else { return None };
-                if samples.is_empty() {
-                    return None;
-                }
-                Some(TimeSeries {
-                    // Prometheus wants labels sorted by name, `__name__` in its sorted position.
-                    labels: key.labels().into_iter().map(|(name, value)| Label { name, value }).collect(),
-                    samples: samples
-                        .into_iter()
-                        .map(|(ts_ns, value)| SampleProto { value, timestamp: ts_ns / 1_000_000 })
-                        .collect(),
-                    histograms: Vec::new(),
-                })
-            })
-            .collect();
         phases.merge_ms = ms(merging.elapsed());
-        Ok((timeseries, phases))
+        Ok((points, phases))
     }
 
     // ---- PromQL HTTP API --------------------------------------------------------------------
@@ -1000,10 +1024,7 @@ impl Server {
         let min_ts_ns = start_ns.saturating_sub(lookback_ns);
         let all_blocks = self.catalog.list_blocks().await?;
         let total_blocks = all_blocks.len();
-        let blocks: Vec<_> = all_blocks
-            .into_iter()
-            .filter(|b| b.overlaps(min_ts_ns, end_ns, None))
-            .collect();
+        let blocks: Vec<_> = all_blocks.into_iter().filter(|b| b.overlaps(min_ts_ns, end_ns, None)).collect();
         if blocks.len() < total_blocks {
             tracing::debug!(
                 matching = blocks.len(),
@@ -1321,21 +1342,45 @@ fn now_unix_ns() -> u128 {
 }
 
 /// Points of one in-memory buffer that match `q`, deduplicated by timestamp (last write wins).
-fn collect_memtable(mem: &MemTable, q: &CompiledQuery, out: &mut PointMap) {
+fn collect_memtable_impl(mem: &MemTable, q: &CompiledQuery, out: &mut PointMap, include_histograms: bool) {
     for (desc, samples) in mem.iter() {
-        let SeriesSamples::Float(samples) = samples else { continue };
         let key = SeriesKey::from_descriptor(desc);
         let labels = key.labels();
         if !q.matches(&labels) {
             continue;
         }
-        let series = out.entry(key).or_insert_with(|| PointSeries::Float(Default::default()));
-        if let PointSeries::Float(series) = series {
-            for s in samples {
-                if s.timestamp_ns >= q.min_ts_ns && s.timestamp_ns <= q.max_ts_ns {
-                    series.insert(s.timestamp_ns, s.value);
+        match samples {
+            SeriesSamples::Float(samples) => {
+                let series = out.entry(key).or_insert_with(|| PointSeries::Float(Default::default()));
+                if let PointSeries::Float(series) = series {
+                    for s in samples {
+                        if s.timestamp_ns >= q.min_ts_ns && s.timestamp_ns <= q.max_ts_ns {
+                            series.insert(s.timestamp_ns, s.value);
+                        }
+                    }
                 }
             }
+            SeriesSamples::Hist(samples) if include_histograms => {
+                let series = out.entry(key).or_insert_with(|| PointSeries::Hist(Default::default()));
+                if let PointSeries::Hist(series) = series {
+                    for s in samples {
+                        if s.timestamp_ns >= q.min_ts_ns && s.timestamp_ns <= q.max_ts_ns {
+                            series.insert(s.timestamp_ns, s.clone());
+                        }
+                    }
+                }
+            }
+            SeriesSamples::Exp(samples) if include_histograms => {
+                let series = out.entry(key).or_insert_with(|| PointSeries::Exp(Default::default()));
+                if let PointSeries::Exp(series) = series {
+                    for s in samples {
+                        if s.timestamp_ns >= q.min_ts_ns && s.timestamp_ns <= q.max_ts_ns {
+                            series.insert(s.timestamp_ns, s.clone());
+                        }
+                    }
+                }
+            }
+            _ => {}
         }
     }
 }
@@ -1506,6 +1551,28 @@ mod tests {
                 (SeriesKey::from_descriptor(&desc), PointSeries::Float(samples))
             })
             .collect()
+    }
+
+    #[tokio::test]
+    async fn discovery_includes_hot_histograms() {
+        use tmb_core::{HistogramSample, MetricKind, Temporality};
+
+        let server = Server::open(Arc::new(InMemory::new()), Config::default()).await.unwrap();
+        let desc = SeriesDescriptor {
+            metric_name: "hist".into(),
+            unit: String::new(),
+            kind: MetricKind::Histogram,
+            temporality: Temporality::Unspecified,
+            is_monotonic: false,
+            attrs: Default::default(),
+        };
+        server.shards[0].state.lock().await.hot.insert_series(
+            &desc,
+            &SeriesSamples::Hist(vec![HistogramSample { timestamp_ns: 1_000_000, ..Default::default() }]),
+        );
+        let query = CompiledQuery { matchers: Vec::new(), min_ts_ns: 0, max_ts_ns: 2_000_000 };
+        let found = server.discover(&query).await.unwrap();
+        assert_eq!(found, vec![vec![("__name__".to_string(), "hist".to_string())]]);
     }
 
     /// `hot` is newer than `flushing`, so it must win an identical timestamp.

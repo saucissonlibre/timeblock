@@ -3,6 +3,7 @@
 
 use std::net::SocketAddr;
 use std::sync::Arc;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use futures::TryStreamExt;
 use object_store::memory::InMemory;
@@ -194,6 +195,14 @@ async fn admin_at(addr: SocketAddr, path: &str) -> String {
     String::from_utf8_lossy(&body).to_string()
 }
 
+async fn get_api_json(harness: &Harness, path: &str) -> serde_json::Value {
+    let (status, body) = request(harness.addr, "GET", path, b"").await;
+    assert_eq!(status, 200, "{path}: {}", String::from_utf8_lossy(&body));
+    let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(json["status"], "success", "{json}");
+    json
+}
+
 async fn objects(store: &Arc<dyn ObjectStore>, prefix: &str) -> Vec<String> {
     let list: Vec<object_store::ObjectMeta> = store.list(Some(&Path::from(prefix))).try_collect().await.unwrap();
     let mut paths: Vec<String> = list.into_iter().map(|o| o.location.to_string()).collect();
@@ -251,6 +260,83 @@ async fn promql_query_endpoints_return_prometheus_json() {
     assert_eq!(a["values"], serde_json::json!([[secs as f64, "1"], [secs as f64 + 1.0, "2"]]));
 
     let (status, body) = request(harness.addr, "GET", "/api/v1/query", b"").await;
+    assert_eq!(status, 400);
+    assert_eq!(serde_json::from_slice::<serde_json::Value>(&body).unwrap()["status"], "error");
+}
+
+#[tokio::test]
+async fn prometheus_discovery_lists_only_the_last_ten_minutes() {
+    let harness = boot(Arc::new(InMemory::new()), config("discovery")).await;
+    let now_ms = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_millis() as i64;
+    let recent_ms = now_ms - 60_000;
+    let old_ms = now_ms - 11 * 60_000;
+    write(
+        &harness,
+        &[
+            (&[("__name__", "recent_metric"), ("job", "a"), ("instance", "one")], &[(recent_ms, 1.0)]),
+            (&[("__name__", "recent_metric"), ("job", "b"), ("instance", "two")], &[(recent_ms, 2.0)]),
+            (&[("__name__", "other_metric"), ("job", "a"), ("zone", "west")], &[(recent_ms, 3.0)]),
+            (&[("__name__", "old_metric"), ("old_only", "yes")], &[(old_ms, 4.0)]),
+        ],
+    )
+    .await;
+
+    for source in ["memtable", "block"] {
+        let end_secs = now_ms as f64 / 1000.0;
+        let start_secs = (now_ms - 3_600_000) as f64 / 1000.0;
+        let label_json = get_api_json(&harness, &format!("/api/v1/labels?start={start_secs}&end={end_secs}")).await;
+        let label_names: Vec<&str> =
+            label_json["data"].as_array().unwrap().iter().map(|v| v.as_str().unwrap()).collect();
+        for expected in ["__name__", "instance", "job", "zone"] {
+            assert!(label_names.contains(&expected), "{source}: missing {expected} in {label_json}");
+        }
+        assert!(!label_names.contains(&"old_only"), "{source}: old label leaked in {label_json}");
+
+        let metrics = get_api_json(&harness, &format!("/api/v1/label/__name__/values?end={end_secs}")).await;
+        assert_eq!(metrics["data"], serde_json::json!(["other_metric", "recent_metric"]), "{source}");
+        let jobs = get_api_json(&harness, &format!("/api/v1/label/job/values?end={end_secs}")).await;
+        assert_eq!(jobs["data"], serde_json::json!(["a", "b"]), "{source}");
+        let filtered = get_api_json(
+            &harness,
+            &format!("/api/v1/label/job/values?end={end_secs}&match[]={}", urlencode("recent_metric{job=~\"a\"}")),
+        )
+        .await;
+        assert_eq!(filtered["data"], serde_json::json!(["a"]), "{source}: {filtered}");
+
+        let selector = urlencode("recent_metric");
+        let series = get_api_json(&harness, &format!("/api/v1/series?end={end_secs}&match[]={selector}")).await;
+        assert_eq!(series["data"].as_array().unwrap().len(), 2, "{source}: {series}");
+
+        let union = get_api_json(
+            &harness,
+            &format!(
+                "/api/v1/series?end={end_secs}&match[]={}&match[]={}",
+                urlencode("recent_metric{job=\"a\"}"),
+                urlencode("other_metric")
+            ),
+        )
+        .await;
+        assert_eq!(
+            union["data"],
+            serde_json::json!([
+                {"__name__": "other_metric", "job": "a", "zone": "west"},
+                {"__name__": "recent_metric", "instance": "one", "job": "a"}
+            ]),
+            "{source}: {union}"
+        );
+
+        let form = format!("end={end_secs}&match[]={}", urlencode("other_metric"));
+        let (status, body) = request(harness.addr, "POST", "/api/v1/series", form.as_bytes()).await;
+        assert_eq!(status, 200, "{}", String::from_utf8_lossy(&body));
+        let posted: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(posted["data"].as_array().unwrap().len(), 1, "{source}: {posted}");
+
+        if source == "memtable" {
+            admin(&harness, "/-/flush").await;
+        }
+    }
+
+    let (status, body) = request(harness.addr, "GET", "/api/v1/labels?start=2&end=1", b"").await;
     assert_eq!(status, 400);
     assert_eq!(serde_json::from_slice::<serde_json::Value>(&body).unwrap()["status"], "error");
 }

@@ -634,7 +634,7 @@ async fn admin_endpoints_and_bad_requests() {
     assert_eq!(status, 200);
     let stats: serde_json::Value = serde_json::from_slice(&body).unwrap();
     assert_eq!(stats["ready"], true);
-    assert_eq!(stats["l0_blocks"], 0);
+    assert_eq!(stats["blocks_by_level"][0], 0);
     assert_eq!(admin(&harness, "/-/flush").await.trim(), "nothing to flush");
     assert_eq!(admin(&harness, "/-/compact").await.trim(), "nothing to compact");
 

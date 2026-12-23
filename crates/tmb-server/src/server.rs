@@ -1000,10 +1000,7 @@ impl Server {
         let min_ts_ns = start_ns.saturating_sub(lookback_ns);
         let all_blocks = self.catalog.list_blocks().await?;
         let total_blocks = all_blocks.len();
-        let blocks: Vec<_> = all_blocks
-            .into_iter()
-            .filter(|b| b.overlaps(min_ts_ns, end_ns, None))
-            .collect();
+        let blocks: Vec<_> = all_blocks.into_iter().filter(|b| b.overlaps(min_ts_ns, end_ns, None)).collect();
         if blocks.len() < total_blocks {
             tracing::debug!(
                 matching = blocks.len(),

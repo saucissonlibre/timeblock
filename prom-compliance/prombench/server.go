@@ -158,17 +158,19 @@ func (o *Tmb) ready(ctx context.Context) error {
 type Stats struct {
 	HotSamples      int64 `json:"hot_samples"`
 	FlushingSamples int64 `json:"flushing_samples"`
-	L0Blocks        int64 `json:"l0_blocks"`
-	L1Blocks        int64 `json:"l1_blocks"`
-	L2Blocks        int64 `json:"l2_blocks"`
-	WriteRequests   int64 `json:"write_requests"`
-	SamplesWritten  int64 `json:"samples_written"`
-	ReadRequests    int64 `json:"read_requests"`
-	Flushes         int64 `json:"flushes"`
-	Compactions     int64 `json:"compactions"`
-	SyncWal         bool  `json:"sync_wal"`
-	WalShards       int64 `json:"wal_shards"`
-	Wal             struct {
+	// L0/L1/L2Blocks keep their scalar keys for backward compatibility, but the server now emits
+	// the `blocks_by_level` array (index = level); UnmarshalJSON prefers the array when present.
+	L0Blocks       int64 `json:"l0_blocks"`
+	L1Blocks       int64 `json:"l1_blocks"`
+	L2Blocks       int64 `json:"l2_blocks"`
+	WriteRequests  int64 `json:"write_requests"`
+	SamplesWritten int64 `json:"samples_written"`
+	ReadRequests   int64 `json:"read_requests"`
+	Flushes        int64 `json:"flushes"`
+	Compactions    int64 `json:"compactions"`
+	SyncWal        bool  `json:"sync_wal"`
+	WalShards      int64 `json:"wal_shards"`
+	Wal            struct {
 		NextSeq             int64 `json:"next_seq"`
 		FragmentsWritten    int64 `json:"fragments_written"`
 		CompactedThroughSeq int64 `json:"compacted_through_seq"`
@@ -187,6 +189,35 @@ type Stats struct {
 		Head    OpLatency `json:"head"`
 	} `json:"s3"`
 	Blocks []BlockStats `json:"blocks"`
+}
+
+// UnmarshalJSON reads the server's stats JSON. Since `blocks_by_level` replaced the per-level
+// scalar keys, the L0/L1/L2 counts are taken from that array (index = level) whenever it is
+// present, so every benchmark printing "N L0 + N L1 + N L2" keeps working unchanged.
+func (s *Stats) UnmarshalJSON(data []byte) error {
+	type statsAlias Stats
+	var a statsAlias
+	if err := json.Unmarshal(data, &a); err != nil {
+		return err
+	}
+	*s = Stats(a)
+	var levels struct {
+		BlocksByLevel []int64 `json:"blocks_by_level"`
+	}
+	if err := json.Unmarshal(data, &levels); err != nil {
+		return err
+	}
+	for level, count := range levels.BlocksByLevel {
+		switch level {
+		case 0:
+			s.L0Blocks = count
+		case 1:
+			s.L1Blocks = count
+		case 2:
+			s.L2Blocks = count
+		}
+	}
+	return nil
 }
 
 // OpLatency is one store operation's call count and latency percentiles, in milliseconds.

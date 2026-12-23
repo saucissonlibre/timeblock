@@ -100,6 +100,48 @@ pub struct PromSeries {
     pub samples: Vec<(i64, f64)>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SelectorMatchOp {
+    Equal,
+    NotEqual,
+    Regex,
+    NotRegex,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SelectorMatcher {
+    pub name: String,
+    pub op: SelectorMatchOp,
+    pub value: String,
+}
+
+pub fn parse_selector(expr: &str) -> Result<Vec<SelectorMatcher>> {
+    let ast = parser::parse(expr).map_err(PromqlError::Parse)?;
+    let Expr::VectorSelector(vs) = ast else {
+        return Err(PromqlError::Unsupported("expected an instant vector selector".into()));
+    };
+    if vs.offset.is_some() {
+        return Err(PromqlError::Unsupported("offset is not supported in discovery selectors".into()));
+    }
+    let mut out = Vec::new();
+    if let Some(name) = vs.name {
+        out.push(SelectorMatcher { name: METRIC_NAME.to_string(), op: SelectorMatchOp::Equal, value: name });
+    }
+    for matcher in vs.matchers.matchers {
+        let op = match matcher.op {
+            MatchOp::Equal => SelectorMatchOp::Equal,
+            MatchOp::NotEqual => SelectorMatchOp::NotEqual,
+            MatchOp::Re(_) => SelectorMatchOp::Regex,
+            MatchOp::NotRe(_) => SelectorMatchOp::NotRegex,
+        };
+        let parsed = SelectorMatcher { name: matcher.name, op, value: matcher.value };
+        if !out.contains(&parsed) {
+            out.push(parsed);
+        }
+    }
+    Ok(out)
+}
+
 /// One registered `.tmb` block table.
 struct BlockTable {
     table: String,

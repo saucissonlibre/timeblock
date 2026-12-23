@@ -36,6 +36,7 @@ One immutable S3 object per time-bounded block:
 | `POST /api/v1/read` | Prometheus Remote Read 1.0 (sample queries over hot, flushing and `.tmb` blocks). |
 | `POST /v1/metrics` | OTLP HTTP metrics (`ExportMetricsServiceRequest`, `application/x-protobuf`, optional `Content-Encoding: gzip`) for all 4 OTel metric types and all 3 attribute scopes. |
 | `GET/POST /api/v1/query`, `/api/v1/query_range` | PromQL instant and range queries over live `.tmb` blocks (including histogram functions). |
+| `GET/POST /api/v1/labels`, `/api/v1/label/<name>/values`, `/api/v1/series` | Prometheus metric, label, label-value and series discovery over at most the last 10 minutes, including hot and flushed data. |
 | `GET /-/ready`, `GET /-/stats`, `GET /-/queries`, `POST /-/queries/reset` | Readiness, WAL/block/S3 stats, and per-query S3 X-ray traces. |
 | `POST /-/flush`, `POST /-/compact` | Manual flush and L0→L1→L2 compaction. |
 

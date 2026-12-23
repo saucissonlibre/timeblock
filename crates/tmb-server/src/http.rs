@@ -1,7 +1,7 @@
 //! HTTP API: Prometheus Remote Write 1.0 / Remote Read 1.0, the PromQL query endpoints, plus the
 //! admin endpoints.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -12,10 +12,11 @@ use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::Router;
-use tmb_promql::PromqlError;
+use tmb_promql::{PromqlError, SelectorMatchOp};
 
 use crate::otlp;
 use crate::proto;
+use crate::proto::{CompiledQuery, Matcher, MatcherType};
 use crate::server::Server;
 use crate::Error;
 
@@ -25,6 +26,9 @@ pub fn router(server: Arc<Server>) -> Router {
         .route("/api/v1/read", post(read))
         .route("/api/v1/query", get(query).post(query))
         .route("/api/v1/query_range", get(query_range).post(query_range))
+        .route("/api/v1/labels", get(labels).post(labels))
+        .route("/api/v1/label/{label_name}/values", get(label_values).post(label_values))
+        .route("/api/v1/series", get(series).post(series))
         .route("/v1/metrics", post(otlp_metrics))
         .route("/-/ready", get(ready))
         .route("/-/flush", post(flush))
@@ -228,6 +232,38 @@ async fn query_range(State(server): State<Arc<Server>>, uri: Uri, body: Bytes) -
     }
 }
 
+const DISCOVERY_WINDOW_NS: i64 = 600_000_000_000;
+
+enum DiscoveryKind {
+    Labels,
+    LabelValues(String),
+    Series,
+}
+
+async fn labels(State(server): State<Arc<Server>>, uri: Uri, body: Bytes) -> Response {
+    discovery(server, uri, body, DiscoveryKind::Labels).await
+}
+
+async fn label_values(
+    State(server): State<Arc<Server>>,
+    axum::extract::Path(label_name): axum::extract::Path<String>,
+    uri: Uri,
+    body: Bytes,
+) -> Response {
+    discovery(server, uri, body, DiscoveryKind::LabelValues(label_name)).await
+}
+
+async fn series(State(server): State<Arc<Server>>, uri: Uri, body: Bytes) -> Response {
+    discovery(server, uri, body, DiscoveryKind::Series).await
+}
+
+async fn discovery(server: Arc<Server>, uri: Uri, body: Bytes, kind: DiscoveryKind) -> Response {
+    match run_discovery(server, uri, body, kind).await {
+        Ok(json) => axum::Json(json).into_response(),
+        Err(e) => promql_error(e),
+    }
+}
+
 /// Wrap a PromQL JSON response with `x-tmb-*` timing headers from the query trace.
 fn query_response(json: serde_json::Value, trace: &crate::metrics::QueryTrace) -> Response {
     let mut headers = HeaderMap::new();
@@ -303,6 +339,111 @@ fn required(params: &mut HashMap<String, String>, name: &str) -> Result<String, 
         .remove(name)
         .filter(|v| !v.trim().is_empty())
         .ok_or_else(|| Error::BadRequest(format!("missing {name} parameter")))
+}
+
+async fn run_discovery(
+    server: Arc<Server>,
+    uri: Uri,
+    body: Bytes,
+    kind: DiscoveryKind,
+) -> Result<serde_json::Value, Error> {
+    let (start_ns, end_ns, selectors) = discovery_params(&uri, &body)?;
+    let mut discovered = BTreeSet::new();
+    if selectors.is_empty() {
+        let query = CompiledQuery { matchers: Vec::new(), min_ts_ns: start_ns, max_ts_ns: end_ns };
+        discovered.extend(server.discover(&query).await?);
+    } else {
+        for selector in selectors {
+            let query = discovery_query(&selector, start_ns, end_ns)?;
+            discovered.extend(server.discover(&query).await?);
+        }
+    }
+    let data = match kind {
+        DiscoveryKind::Labels => {
+            let names: BTreeSet<String> =
+                discovered.iter().flat_map(|labels| labels.iter().map(|(name, _)| name.clone())).collect();
+            serde_json::to_value(names)?
+        }
+        DiscoveryKind::LabelValues(label_name) => {
+            if label_name.is_empty() {
+                return Err(Error::BadRequest("label name cannot be empty".into()));
+            }
+            let values: BTreeSet<String> = discovered
+                .iter()
+                .filter_map(|labels| {
+                    labels.iter().find(|(name, _)| name == &label_name).map(|(_, value)| value.clone())
+                })
+                .collect();
+            serde_json::to_value(values)?
+        }
+        DiscoveryKind::Series => serde_json::Value::Array(
+            discovered
+                .iter()
+                .map(|labels| {
+                    serde_json::Value::Object(
+                        labels
+                            .iter()
+                            .map(|(name, value)| (name.clone(), serde_json::Value::String(value.clone())))
+                            .collect(),
+                    )
+                })
+                .collect(),
+        ),
+    };
+    Ok(serde_json::json!({ "status": "success", "data": data }))
+}
+
+fn discovery_params(uri: &Uri, body: &Bytes) -> Result<(i64, i64, Vec<String>), Error> {
+    let mut params = parse_form_multi(uri.query().unwrap_or(""));
+    if !body.is_empty() {
+        for (name, values) in parse_form_multi(&String::from_utf8_lossy(body)) {
+            params.entry(name).or_default().extend(values);
+        }
+    }
+    let end_ns = match last_param(&params, "end") {
+        Some(value) if !value.trim().is_empty() => parse_time(value)?,
+        _ => now_ns(),
+    };
+    let earliest_ns = end_ns.saturating_sub(DISCOVERY_WINDOW_NS);
+    let start_ns = match last_param(&params, "start") {
+        Some(value) if !value.trim().is_empty() => parse_time(value)?,
+        _ => earliest_ns,
+    }
+    .max(earliest_ns);
+    if start_ns > end_ns {
+        return Err(Error::BadRequest("start must be before end".into()));
+    }
+    let selectors = params.get("match[]").or_else(|| params.get("match")).cloned().unwrap_or_default();
+    Ok((start_ns, end_ns, selectors))
+}
+
+fn last_param<'a>(params: &'a HashMap<String, Vec<String>>, name: &str) -> Option<&'a str> {
+    params.get(name)?.last().map(String::as_str)
+}
+
+fn discovery_query(selector: &str, start_ns: i64, end_ns: i64) -> Result<CompiledQuery, Error> {
+    let matchers = tmb_promql::parse_selector(selector)?
+        .into_iter()
+        .map(|matcher| {
+            let op = match matcher.op {
+                SelectorMatchOp::Equal => MatcherType::Eq,
+                SelectorMatchOp::NotEqual => MatcherType::Neq,
+                SelectorMatchOp::Regex => MatcherType::Re,
+                SelectorMatchOp::NotRegex => MatcherType::Nre,
+            };
+            Matcher::new(&matcher.name, op, &matcher.value)
+        })
+        .collect::<crate::Result<Vec<_>>>()?;
+    Ok(CompiledQuery { matchers, min_ts_ns: start_ns, max_ts_ns: end_ns })
+}
+
+fn parse_form_multi(raw: &str) -> HashMap<String, Vec<String>> {
+    let mut out: HashMap<String, Vec<String>> = HashMap::new();
+    for pair in raw.split('&').filter(|pair| !pair.is_empty()) {
+        let (name, value) = pair.split_once('=').unwrap_or((pair, ""));
+        out.entry(percent_decode(name)).or_default().push(percent_decode(value));
+    }
+    out
 }
 
 fn vector_json(series: &[tmb_promql::PromSeries]) -> serde_json::Value {

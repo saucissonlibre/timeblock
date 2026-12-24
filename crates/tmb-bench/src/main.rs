@@ -15,9 +15,7 @@ use clap::{Parser, Subcommand};
 use object_store::memory::InMemory;
 use object_store::path::Path;
 use object_store::{ObjectStore, ObjectStoreExt};
-use tmb_core::{
-    AttrKey, AttrOp, AttrFilter, AttrScope, BlockBuilder, BlockReader, ReadOptions, ScanQuery,
-};
+use tmb_core::{AttrFilter, AttrKey, AttrOp, AttrScope, BlockBuilder, BlockReader, ReadOptions, ScanQuery};
 
 use generator::Config;
 
@@ -82,11 +80,7 @@ async fn cmd_size(series: usize, samples: usize) {
     let tmp = std::env::temp_dir().join("tmb-bench-size.parquet");
     let stats = parquet::write_parquet(&cfg, &tmp).unwrap();
     let pq_ms = t.elapsed().as_millis();
-    println!(
-        "parquet: {} ({} bytes)  write: {pq_ms} ms",
-        fmt_bytes(stats.bytes),
-        stats.bytes
-    );
+    println!("parquet: {} ({} bytes)  write: {pq_ms} ms", fmt_bytes(stats.bytes), stats.bytes);
     println!();
 
     let ratio = stats.bytes as f64 / tmb_size as f64;
@@ -130,10 +124,7 @@ async fn cmd_scan(series: usize, samples: usize) {
     println!("{:<40} {:>10} {:>10} {:>10}", "filter", "rows", "series", "time");
     println!("{}", "-".repeat(76));
     for (label, key, op) in &filters {
-        let q = ScanQuery {
-            attr_filters: vec![AttrFilter { key: key.clone(), op: op.clone() }],
-            ..Default::default()
-        };
+        let q = ScanQuery { attr_filters: vec![AttrFilter { key: key.clone(), op: op.clone() }], ..Default::default() };
         // Warmup + 3 timed runs.
         let _ = reader.scan(&q).await.unwrap();
         let mut best_ms = f64::MAX;

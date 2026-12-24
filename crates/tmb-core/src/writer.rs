@@ -21,8 +21,7 @@ use crate::error::{Result, TmbError};
 use crate::format::*;
 use crate::index::{build_blocked_key_payloads, build_key_payloads, key_cardinality};
 use crate::model::{
-    AttrKey, AttrScope, ExpBuckets, ExpHistogramSample, HistogramSample, MetricKind, Sample, SeriesDescriptor,
-    Temporality,
+    AttrKey, ExpBuckets, ExpHistogramSample, HistogramSample, MetricKind, Sample, SeriesDescriptor, Temporality,
 };
 
 /// End of a collision chain.
@@ -685,8 +684,8 @@ impl BlockBuilder {
     }
 
     /// Final `series_id` order: metrics by name (one contiguous range each), then per metric by
-    /// dense/low-cardinality attributes first so series sharing `(cluster, namespace, service)`
-    /// land in adjacent ids and their chunks coalesce into few S3 GETs.
+    /// dense/low-cardinality attributes first so series sharing common attribute values land in
+    /// adjacent ids and their chunks coalesce into few S3 GETs.
     ///
     /// Each series sorts on one precomputed big-endian rank blob, so a comparison is a `memcmp`
     /// instead of 120 attribute lookups.
@@ -713,7 +712,6 @@ impl BlockBuilder {
                 let key = &self.keys[k as usize];
                 (
                     *present * 2 < n,
-                    scope_priority(key.scope),
                     values.len(),
                     std::cmp::Reverse(*present),
                     key.name.as_str(),
@@ -787,14 +785,6 @@ fn compress_zstd(comp: &mut Option<zstd::bulk::Compressor<'static>>, raw: &[u8],
     let n = c.compress_to_buffer(raw, out)?;
     out.truncate(n);
     Ok(())
-}
-
-fn scope_priority(s: AttrScope) -> u8 {
-    match s {
-        AttrScope::Resource => 0,
-        AttrScope::DataPoint => 1,
-        AttrScope::Scope => 2,
-    }
 }
 
 /// Borrow of one time-sorted chunk slice of a series payload.
@@ -898,6 +888,7 @@ fn rollup(vals: impl Iterator<Item = Option<f64>>, pick: fn(f64, f64) -> f64) ->
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::model::AttrScope;
 
     fn desc(metric: &str, attrs: [(&str, &str); 1]) -> SeriesDescriptor {
         SeriesDescriptor {

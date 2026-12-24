@@ -1,105 +1,168 @@
+//! `.tmb` format benchmarks: size vs Parquet, label-filtered series scans.
+//!
+//! ```text
+//! cargo run --release -p tmb-bench -- size  [--series 100000] [--samples 240]
+//! cargo run --release -p tmb-bench -- scan  [--series 100000] [--samples 240]
+//! ```
+
+mod generator;
+mod parquet;
+
 use std::sync::Arc;
+use std::time::Instant;
 
-use clap::{Parser, ValueEnum};
-use object_store::aws::AmazonS3Builder;
-use tmb_bench::generator::{Config, FIXED_KEYS};
-use tmb_bench::latency::LatencyProfile;
-use tmb_bench::{SeriesSource, SkewConfig};
-use url::Url;
+use clap::{Parser, Subcommand};
+use object_store::memory::InMemory;
+use object_store::path::Path;
+use object_store::{ObjectStore, ObjectStoreExt};
+use tmb_core::{
+    AttrKey, AttrOp, AttrFilter, AttrScope, BlockBuilder, BlockReader, ReadOptions, ScanQuery,
+};
 
-/// `.tmb` vs tuned Parquet on S3: writes all formats, runs the fixture's queries cold and
-/// warm-meta under every simulated latency profile, prints Markdown.
+use generator::Config;
+
 #[derive(Parser)]
+#[command(name = "tmb-bench", about = ".tmb format benchmarks")]
 struct Args {
-    #[arg(long, default_value = "http://127.0.0.1:7070")]
-    endpoint: String,
-    #[arg(long, default_value = "tmb-bench")]
-    bucket: String,
-    /// `default` = the 24M-row 8-metric fixture; `skew-1k-30s` = 1,000 metric names in six tiers,
-    /// 2,430,000 series, 291,600,000 datapoints at a 30 s cadence.
-    #[arg(long, value_enum, default_value_t = Workload::Default)]
-    workload: Workload,
-    #[arg(long, default_value_t = 100_000)]
-    series: usize,
-    #[arg(long, default_value_t = 240)]
-    samples_per_series: usize,
-    #[arg(long, default_value_t = 120)]
-    attr_keys: usize,
-    #[arg(long, default_value_t = 42)]
-    seed: u64,
-    /// `skew-1k-30s` only: divides every tier's cardinality (min 1). 1 = the reported fixture;
-    /// any other value is a bounded preflight so the memory curve can be measured, not guessed.
-    #[arg(long, default_value_t = 1)]
-    scale: u32,
-    #[arg(long, default_value = "bench")]
-    prefix: String,
-    /// Disk-backed scratch for the Parquet writers; never the `/tmp` tmpfs for the big fixture.
-    #[arg(long, default_value = ".")]
-    scratch: String,
-    /// Repetitions per query/format/mode; latency is the median.
-    #[arg(long, default_value_t = 3)]
-    runs: usize,
-    /// Restrict the run to some formats (`parquet-wide,parquet-map,vortex-wide,tmb`); the default
-    /// writes and measures all four in one process so their results are compared against each other.
-    #[arg(long, value_delimiter = ',', default_value = "parquet-wide,parquet-map,vortex-wide,tmb")]
-    formats: Vec<String>,
-    /// Comma-separated simulated S3 latency profiles: local, zonal, regional.
-    #[arg(long, value_delimiter = ',', default_value = "local,zonal,regional")]
-    profiles: Vec<LatencyProfile>,
+    #[command(subcommand)]
+    command: Command,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
-enum Workload {
-    Default,
-    #[value(name = "skew-1k-30s")]
-    Skew1k30s,
+#[derive(Subcommand)]
+enum Command {
+    /// Compare .tmb vs Parquet file sizes on the same synthetic dataset.
+    Size {
+        #[arg(long, default_value_t = 100_000)]
+        series: usize,
+        #[arg(long, default_value_t = 240)]
+        samples: usize,
+    },
+    /// Build a .tmb block, then time label-filtered series scans.
+    Scan {
+        #[arg(long, default_value_t = 100_000)]
+        series: usize,
+        #[arg(long, default_value_t = 240)]
+        samples: usize,
+    },
+}
+
+fn fmt_bytes(n: u64) -> String {
+    if n >= 1_000_000_000 {
+        format!("{:.2} GB", n as f64 / 1e9)
+    } else if n >= 1_000_000 {
+        format!("{:.2} MB", n as f64 / 1e6)
+    } else if n >= 1_000 {
+        format!("{:.2} kB", n as f64 / 1e3)
+    } else {
+        format!("{n} B")
+    }
+}
+
+async fn cmd_size(series: usize, samples: usize) {
+    let cfg = Config { series, samples_per_series: samples };
+    let total_rows = series * samples;
+    println!("dataset: {series} series x {samples} samples = {total_rows} rows");
+    println!();
+
+    // --- .tmb ---
+    let t = Instant::now();
+    let mut builder = BlockBuilder::new();
+    let mut buf = Vec::new();
+    for i in 0..series as u64 {
+        generator::samples(i, samples, &mut buf);
+        builder.add(&generator::descriptor(i), &buf).unwrap();
+    }
+    let tmb_bytes = builder.finish().unwrap();
+    let tmb_ms = t.elapsed().as_millis();
+    let tmb_size = tmb_bytes.len() as u64;
+    println!(".tmb   : {} ({} bytes)  write: {tmb_ms} ms", fmt_bytes(tmb_size), tmb_size);
+
+    // --- Parquet ---
+    let t = Instant::now();
+    let tmp = std::env::temp_dir().join("tmb-bench-size.parquet");
+    let stats = parquet::write_parquet(&cfg, &tmp).unwrap();
+    let pq_ms = t.elapsed().as_millis();
+    println!(
+        "parquet: {} ({} bytes)  write: {pq_ms} ms",
+        fmt_bytes(stats.bytes),
+        stats.bytes
+    );
+    println!();
+
+    let ratio = stats.bytes as f64 / tmb_size as f64;
+    let bpr_tmb = tmb_size as f64 / total_rows as f64;
+    let bpr_pq = stats.bytes as f64 / total_rows as f64;
+    println!("ratio (parquet/.tmb): {ratio:.3}x");
+    println!("bytes/row:  .tmb={bpr_tmb:.2}  parquet={bpr_pq:.2}");
+}
+
+async fn cmd_scan(series: usize, samples: usize) {
+    println!("building .tmb block: {series} series x {samples} samples ...");
+    let t = Instant::now();
+    let mut builder = BlockBuilder::new();
+    let mut buf = Vec::new();
+    for i in 0..series as u64 {
+        generator::samples(i, samples, &mut buf);
+        builder.add(&generator::descriptor(i), &buf).unwrap();
+    }
+    let bytes = builder.finish().unwrap();
+    println!("  built {} in {} ms", fmt_bytes(bytes.len() as u64), t.elapsed().as_millis());
+
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let path = Path::from("bench.tmb");
+    store.put(&path, bytes.into()).await.unwrap();
+    let reader = BlockReader::open(store, path, ReadOptions::default()).await.unwrap();
+    println!();
+
+    // Benchmark: get all series for a single label value (e.g. service.name = "svc-00").
+    let filters: Vec<(&str, AttrKey, AttrOp)> = vec![
+        ("service.name = svc-00", AttrKey::new(AttrScope::Resource, "service.name"), AttrOp::Eq("svc-00".into())),
+        ("namespace = ns-00", AttrKey::new(AttrScope::Resource, "k8s.namespace.name"), AttrOp::Eq("ns-00".into())),
+        ("cluster = c0", AttrKey::new(AttrScope::Resource, "k8s.cluster.name"), AttrOp::Eq("c0".into())),
+        (
+            "service.name =~ svc-0[12]",
+            AttrKey::new(AttrScope::Resource, "service.name"),
+            AttrOp::Regex("svc-0[12]".into()),
+        ),
+        ("pod exists", AttrKey::new(AttrScope::Resource, "k8s.pod.name"), AttrOp::Exists),
+    ];
+
+    println!("{:<40} {:>10} {:>10} {:>10}", "filter", "rows", "series", "time");
+    println!("{}", "-".repeat(76));
+    for (label, key, op) in &filters {
+        let q = ScanQuery {
+            attr_filters: vec![AttrFilter { key: key.clone(), op: op.clone() }],
+            ..Default::default()
+        };
+        // Warmup + 3 timed runs.
+        let _ = reader.scan(&q).await.unwrap();
+        let mut best_ms = f64::MAX;
+        let mut total_rows = 0usize;
+        let mut unique_series = std::collections::HashSet::new();
+        for _ in 0..3 {
+            let t = Instant::now();
+            let batches = reader.scan(&q).await.unwrap();
+            let ms = t.elapsed().as_secs_f64() * 1000.0;
+            best_ms = best_ms.min(ms);
+            total_rows = batches.iter().map(|b| b.num_rows()).sum();
+            for b in &batches {
+                if let Some(h) = b.column_by_name("series_hash") {
+                    let a = h.as_any().downcast_ref::<arrow::array::UInt64Array>().unwrap();
+                    for i in 0..a.len() {
+                        unique_series.insert(a.value(i));
+                    }
+                }
+            }
+        }
+        println!("{:<40} {:>10} {:>10} {:>8.1} ms", label, total_rows, unique_series.len(), best_ms);
+    }
 }
 
 #[tokio::main]
-async fn main() -> tmb_bench::BResult<()> {
-    let a = Args::parse();
-    if a.series < 8 * 58 || a.attr_keys < FIXED_KEYS + 18 || a.samples_per_series == 0 || a.runs == 0 {
-        return Err("need --series >= 464, --attr-keys >= 28, --samples-per-series >= 1, --runs >= 1".into());
+async fn main() {
+    let args = Args::parse();
+    match args.command {
+        Command::Size { series, samples } => cmd_size(series, samples).await,
+        Command::Scan { series, samples } => cmd_scan(series, samples).await,
     }
-    let mut profiles = Vec::new();
-    for p in &a.profiles {
-        if !profiles.contains(p) {
-            profiles.push(*p);
-        }
-    }
-    if profiles.is_empty() {
-        return Err("need at least one --profiles entry".into());
-    }
-    let s3 = AmazonS3Builder::new()
-        .with_endpoint(&a.endpoint)
-        .with_bucket_name(&a.bucket)
-        .with_access_key_id("tmbadmin")
-        .with_secret_access_key("tmbsecret123")
-        .with_region("us-east-1")
-        .with_allow_http(true)
-        .build()?;
-    let src: Arc<dyn SeriesSource> = match a.workload {
-        // `--series` / `--samples-per-series` are the default fixture's own knobs.
-        Workload::Default => Arc::new(tmb_bench::generator::Dataset::new(Config {
-            series: a.series,
-            samples_per_series: a.samples_per_series,
-            attr_keys: a.attr_keys,
-            seed: a.seed,
-        })),
-        Workload::Skew1k30s => Arc::new(tmb_bench::skew::SkewDataset::new(SkewConfig {
-            attr_keys: a.attr_keys,
-            seed: a.seed,
-            scale: a.scale,
-        })),
-    };
-    let formats: Vec<tmb_bench::Format> =
-        a.formats.iter().map(|f| tmb_bench::Format::parse(f)).collect::<tmb_bench::BResult<Vec<_>>>()?;
-    if formats.is_empty() {
-        return Err("need at least one --formats entry".into());
-    }
-    let scratch = tmb_bench::scratch_dir(&a.scratch)?;
-    let url = Url::parse(&format!("s3://{}", a.bucket))?;
-    let md = tmb_bench::run(src, Arc::new(s3), &url, &a.prefix, &scratch, a.runs, &profiles, &formats).await?;
-    println!("{md}");
-    Ok(())
 }

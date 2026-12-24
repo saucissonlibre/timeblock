@@ -1,9 +1,13 @@
 [package]
 name = "tmb-core"
+description = "S3-native single-file block format for OpenTelemetry metrics (.tmb)"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-publish.workspace = true
+repository.workspace = true
+publish = true
+keywords = ["opentelemetry", "metrics", "timeseries", "s3", "columnar"]
+categories = ["data-structures", "encoding", "database"]
 
 [dependencies]
 arrow.workspace = true

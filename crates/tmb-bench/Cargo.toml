@@ -1,29 +1,17 @@
 [package]
 name = "tmb-bench"
+description = "Benchmarks for the .tmb format: size vs Parquet, label-filtered series scans"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-publish.workspace = true
+repository.workspace = true
+publish = false
 
 [dependencies]
 tmb-core.workspace = true
-tmb-datafusion.workspace = true
-datafusion = { workspace = true, features = ["parquet", "nested_expressions"] }
-parquet = { workspace = true, features = ["arrow", "zstd"] }
-# Vortex default codecs (incl. zstd) + object_store reads; no wasm/parquet-variant baggage.
-vortex = { version = "0.97", default-features = false, features = ["files", "object_store", "zstd"] }
-vortex-datafusion = "0.97"
 arrow.workspace = true
-object_store = { workspace = true, features = ["aws"] }
+parquet = { workspace = true, features = ["arrow", "zstd"] }
+object_store.workspace = true
 tokio = { workspace = true, features = ["time"] }
-async-trait.workspace = true
 futures.workspace = true
-url = "2"
 clap = { version = "4", features = ["derive"] }
-regex.workspace = true
-serde.workspace = true
-serde_json.workspace = true
-sha2.workspace = true
-
-[dev-dependencies]
-tokio = { workspace = true, features = ["test-util"] }

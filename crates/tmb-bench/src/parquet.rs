@@ -43,16 +43,13 @@ fn collect_keys(cfg: &generator::Config) -> (Vec<AttrKey>, Vec<BTreeSet<String>>
 pub fn write_parquet(cfg: &generator::Config, path: &std::path::Path) -> Result<SizeStats, Box<dyn std::error::Error>> {
     let (keys, dicts, metric_names) = collect_keys(cfg);
 
-    let schema: SchemaRef = Arc::new(Schema::new(
-        (0..6).map(core_field).chain(keys.iter().map(attr_field)).collect::<Vec<_>>(),
-    ));
+    let schema: SchemaRef =
+        Arc::new(Schema::new((0..6).map(core_field).chain(keys.iter().map(attr_field)).collect::<Vec<_>>()));
 
     let dict_arrays: Vec<ArrayRef> =
         dicts.iter().map(|s| Arc::new(StringArray::from_iter_values(s)) as ArrayRef).collect();
-    let dict_ids: Vec<HashMap<&str, u32>> = dicts
-        .iter()
-        .map(|s| s.iter().enumerate().map(|(i, v)| (v.as_str(), i as u32)).collect())
-        .collect();
+    let dict_ids: Vec<HashMap<&str, u32>> =
+        dicts.iter().map(|s| s.iter().enumerate().map(|(i, v)| (v.as_str(), i as u32)).collect()).collect();
     let key_idx: HashMap<AttrKey, usize> = keys.iter().cloned().enumerate().map(|(i, k)| (k, i)).collect();
     let metric_dict: ArrayRef = Arc::new(StringArray::from_iter_values(&metric_names));
 

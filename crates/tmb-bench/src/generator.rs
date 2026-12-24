@@ -42,10 +42,7 @@ pub fn descriptor(i: u64) -> SeriesDescriptor {
     attrs.insert(AttrKey::new(AttrScope::Resource, "k8s.namespace.name"), format!("ns-{:02}", i % NAMESPACES));
     attrs.insert(AttrKey::new(AttrScope::Resource, "service.name"), format!("svc-{:02}", i % SERVICES));
     attrs.insert(AttrKey::new(AttrScope::Resource, "k8s.node.name"), format!("node-{:03}", i % NODES));
-    attrs.insert(
-        AttrKey::new(AttrScope::Resource, "k8s.pod.name"),
-        format!("svc-{:02}-pod-{:07}", i % SERVICES, i),
-    );
+    attrs.insert(AttrKey::new(AttrScope::Resource, "k8s.pod.name"), format!("svc-{:02}-pod-{:07}", i % SERVICES, i));
     attrs.insert(AttrKey::new(AttrScope::Scope, "otel.scope.name"), format!("lib-{}", i % 8));
     attrs.insert(AttrKey::new(AttrScope::Scope, "otel.scope.version"), format!("1.{}", i % 4));
     SeriesDescriptor {
@@ -65,9 +62,6 @@ pub fn samples(i: u64, n: usize, out: &mut Vec<Sample>) {
     for j in 0..n as i64 {
         let jitter =
             (i.wrapping_mul(2_654_435_761).wrapping_add((j as u64).wrapping_mul(40_503)) % 1_000) as i64 * 1_000_000;
-        out.push(Sample {
-            timestamp_ns: T0_NS + j * STEP_NS + jitter,
-            value: i as f64 * 0.5 + j as f64 * 0.25,
-        });
+        out.push(Sample { timestamp_ns: T0_NS + j * STEP_NS + jitter, value: i as f64 * 0.5 + j as f64 * 0.25 });
     }
 }

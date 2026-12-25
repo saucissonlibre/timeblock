@@ -971,7 +971,7 @@ fn hist_samples(n: usize, seed: i64, shared_bounds: Option<Vec<f64>>) -> Vec<His
                 timestamp_ns: T0 + i * STEP + (i * seed % 5) * 1_000_000,
                 count: counts.iter().sum(),
                 sum: (i % 4 != 0).then_some(i as f64 * seed as f64 * 1.5),
-                min: (i % 2 == 0).then(|| -(i as f64)),
+                min: (i % 2 == 0).then_some(-(i as f64)),
                 max: (i % 3 != 0).then_some(i as f64),
                 explicit_bounds: bounds,
                 bucket_counts: counts,

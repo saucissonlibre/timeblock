@@ -195,59 +195,223 @@ pub fn descriptor(i: u64, total: usize) -> SeriesDescriptor {
     SeriesDescriptor { metric_name: metric_name.into(), unit: unit.into(), kind, temporality, is_monotonic, attrs }
 }
 
-/// Generate `n` samples for series `i` with deterministic, realistic value patterns.
+/// Deterministic hash-based noise in [0, 1). Uses xxh3 so each (series, sample)
+/// pair gets independent entropy — unlike modular arithmetic which creates
+/// repeating patterns that compress unrealistically well.
+/// Zero-allocation: hashes the three u64s as a single 24-byte stack array.
+fn noise(series: u64, sample: u64, salt: u64) -> f64 {
+    let mut buf = [0u8; 24];
+    buf[0..8].copy_from_slice(&series.to_le_bytes());
+    buf[8..16].copy_from_slice(&sample.to_le_bytes());
+    buf[16..24].copy_from_slice(&salt.to_le_bytes());
+    let h = xxhash_rust::xxh3::xxh3_64(&buf);
+    (h >> 11) as f64 / (1u64 << 53) as f64
+}
+
+/// Smooth random-walk component with mean reversion (Ornstein-Uhlenbeck-like).
+/// Returns a value in roughly [-1, 1] that changes smoothly over time.
+/// Uses hash-based increments so it's deterministic but has temporal correlation.
+fn smooth_walk(series: u64, sample: u64, salt: u64, mean_reversion: f64) -> f64 {
+    // Sum of decays: each past step contributes less (exponential decay).
+    // This creates temporal correlation without storing state.
+    let mut value = 0.0f64;
+    let mut weight = 1.0f64;
+    let decay = 1.0 - mean_reversion;
+    // Look back up to 32 steps — enough for smooth correlation.
+    let lookback = sample.min(32);
+    for k in 0..lookback {
+        let step_sample = sample - k;
+        let increment = (noise(series, step_sample, salt) - 0.5) * 2.0;
+        value += increment * weight;
+        weight *= decay;
+    }
+    // Normalize by total weight to keep in [-1, 1] range.
+    let total_weight: f64 = (0..lookback).map(|k| decay.powi(k as i32)).sum();
+    if total_weight > 0.0 {
+        value / total_weight
+    } else {
+        0.0
+    }
+}
+
+/// Diurnal pattern: sinusoidal with per-series random phase and amplitude.
+/// Returns a value in [-1, 1].
+fn diurnal(series: u64, sample: u64, samples_per_day: f64) -> f64 {
+    let phase = noise(series, 0, 100) * 2.0 * std::f64::consts::PI;
+    let angle = (sample as f64 / samples_per_day) * 2.0 * std::f64::consts::PI + phase;
+    angle.sin()
+}
+
+/// Round a value to `decimals` decimal places, mimicking real metric precision.
+/// Real exporters report limited precision (e.g. CPU to 4 decimals, memory as
+/// integer bytes). This matters for compression: .tmb's VM_DECIMAL codec can
+/// scale limited-precision values to integers and delta-encode them, which is
+/// far more effective than Gorilla XOR on full-precision f64 noise.
+fn round_to(value: f64, decimals: u32) -> f64 {
+    let scale = 10f64.powi(decimals as i32);
+    (value * scale).round() / scale
+}
+
+/// Generate `n` samples for series `i` with realistic value patterns.
+///
+/// Each metric combines three components:
+/// - **Diurnal**: daily cycle (sinusoidal, per-series phase)
+/// - **Smooth walk**: temporally correlated drift (Ornstein-Uhlenbeck-like)
+/// - **Fast noise**: small independent per-sample variation
+///
+/// Values are rounded to realistic precision per metric type (e.g. CPU to 4
+/// decimals, memory as integer bytes). This mirrors real exporters and allows
+/// integer-scaling codecs (VM_DECIMAL) to activate.
 pub fn samples(i: u64, n: usize, total: usize, out: &mut Vec<Sample>) {
     out.clear();
     out.reserve(n);
     let cat = category_of(i, total);
+    let samples_per_day = 86_400.0 / 15.0; // 15s scrape = 5760 samples/day
+
+    // Per-series constant offsets (hash-based, fixed for the series lifetime).
+    let offset_a = noise(i, 0, 200);
+    let offset_b = noise(i, 0, 201);
+
     for j in 0..n as i64 {
-        let jitter =
-            (i.wrapping_mul(2_654_435_761).wrapping_add((j as u64).wrapping_mul(40_503)) % 1_000) as i64 * 1_000_000;
+        let ju = j as u64;
+        // Timestamp jitter: small, hash-based, ±500ms.
+        let jitter = ((noise(i, ju, 0) - 0.5) * 1_000_000_000.0) as i64;
         let ts = T0_NS + j * STEP_NS + jitter;
+
+        let diurnal_val = diurnal(i, ju, samples_per_day);
+        let walk_val = smooth_walk(i, ju, 300, 0.1); // 10% mean reversion per step
+        let fast_noise = noise(i, ju, 400) - 0.5; // [-0.5, 0.5]
+
         let base = match cat {
             Category::PodContainer => {
                 if i.is_multiple_of(2) {
-                    // CPU seconds: slowly increasing counter-like gauge
-                    0.001 * (i % 100) as f64 + j as f64 * 0.015 + ((i * 7 + j as u64 * 3) % 10) as f64 * 0.001
+                    // CPU usage (cores): diurnal workload + smooth drift + noise.
+                    // Range: 0.01 to ~2 cores. Counter-style cumulative CPU seconds.
+                    let cpu_cores = 0.05 + offset_a * 0.5 + diurnal_val * 0.3 + walk_val * 0.2 + fast_noise * 0.02;
+                    let cpu_cores = cpu_cores.max(0.001);
+                    // Cumulative CPU seconds = integral of cores over time.
+                    // Approximate: sum of per-step CPU usage.
+                    // For simplicity, scale by sample index (monotonic counter).
+                    j as f64 * cpu_cores * 15.0 + offset_b * 100.0
                 } else {
-                    // Memory bytes: diurnal pattern with noise
-                    let day_phase = (j as f64 / 240.0) * 2.0 * std::f64::consts::PI;
-                    50_000_000.0
-                        + (i % 50) as f64 * 1_000_000.0
-                        + day_phase.sin() * 10_000_000.0
-                        + ((i * 13 + j as u64 * 7) % 100) as f64 * 100_000.0
+                    // Memory working set (bytes): gradual changes + diurnal + noise.
+                    // Step-like: grows slowly, occasional jumps (allocations).
+                    let base_mb = 50.0 + offset_a * 200.0;
+                    let diurnal_mb = diurnal_val * 20.0;
+                    let walk_mb = walk_val * 30.0;
+                    let noise_mb = fast_noise * 2.0;
+                    // Occasional allocation jumps.
+                    let jump = if noise(i, ju, 401) > 0.98 { noise(i, ju, 402) * 50.0 } else { 0.0 };
+                    (base_mb + diurnal_mb + walk_mb + noise_mb + jump).max(1.0) * 1_000_000.0
                 }
             }
             Category::ServiceHttp => {
                 if i.is_multiple_of(2) {
-                    // Request counter: monotonically increasing
-                    (i % 1000) as f64 * 100.0 + j as f64 * (1.0 + (i % 5) as f64)
+                    // HTTP request counter: monotonic, rate follows diurnal pattern.
+                    // Rate varies smoothly (diurnal + walk), counter accumulates.
+                    let rate = 1.0 + offset_a * 5.0 + diurnal_val * 3.0 + walk_val * 2.0;
+                    let rate = rate.max(0.1);
+                    // Counter = cumulative sum. Approximate with linear * varying rate.
+                    // Use integral approximation: sum of rate over time.
+                    // For simplicity: base + j * avg_rate + walk contribution.
+                    offset_b * 10_000.0 + j as f64 * rate + walk_val * 50.0
                 } else {
-                    // Latency: mostly stable with occasional spikes
-                    let spike = if (i.wrapping_add(j as u64 * 31)).is_multiple_of(97) { 500.0 } else { 0.0 };
-                    20.0 + (i % 30) as f64 + ((i * 17 + j as u64 * 11) % 20) as f64 * 0.5 + spike
+                    // HTTP latency (ms): stable baseline + diurnal + occasional spikes.
+                    // p99 >> p50: most values low, rare large spikes.
+                    let baseline = 5.0 + offset_a * 30.0;
+                    let diurnal_lat = diurnal_val * baseline * 0.3;
+                    let walk_lat = walk_val * baseline * 0.2;
+                    // Spike: 2% of samples have 10-100x latency.
+                    let spike =
+                        if noise(i, ju, 403) > 0.98 { baseline * (5.0 + noise(i, ju, 404) * 95.0) } else { 0.0 };
+                    let noise_lat = fast_noise * baseline * 0.1;
+                    (baseline + diurnal_lat + walk_lat + noise_lat + spike).max(0.1)
                 }
             }
             Category::NodeInfra => {
                 if i.is_multiple_of(2) {
-                    // Network bytes: counter
-                    (i % 200) as f64 * 1_000_000.0 + j as f64 * 50_000.0
+                    // Network receive bytes: counter, bursty traffic.
+                    // Rate follows diurnal + smooth walk (bursty).
+                    let base_rate = 50_000.0 + offset_a * 500_000.0;
+                    let rate = base_rate * (1.0 + diurnal_val * 0.5 + walk_val * 0.8);
+                    let rate = rate.max(1000.0);
+                    offset_b * 1e12 + j as f64 * rate + fast_noise * 10_000.0
                 } else {
-                    // Filesystem free: slowly decreasing
-                    500_000_000_000.0 - (i % 100) as f64 * 1_000_000_000.0 - j as f64 * 100_000.0
+                    // Filesystem free bytes: slowly decreasing, step changes on cleanup.
+                    let initial = 200e9 + offset_a * 500e9;
+                    let drain_rate = 100_000.0 + offset_b * 500_000.0;
+                    let walk_drain = walk_val * 200_000.0;
+                    // Occasional cleanup (jump up in free space).
+                    let cleanup = if noise(i, ju, 405) > 0.99 { noise(i, ju, 406) * 10e9 } else { 0.0 };
+                    (initial - j as f64 * (drain_rate + walk_drain) + cleanup).max(1e9)
                 }
             }
             Category::NamespaceQuota => {
-                // Quota: mostly constant, occasional change
-                1000.0 + (i % 20) as f64 * 100.0 + if j % 80 == 0 { 50.0 } else { 0.0 }
+                // Quota: constant for long periods, occasional step changes.
+                // Uses smooth walk with high mean reversion (stays near base).
+                let base_q = 1000.0 + offset_a * 10_000.0;
+                let walk_q = smooth_walk(i, ju, 301, 0.5) * 500.0; // high mean reversion
+                let step = if noise(i, ju, 407) > 0.998 { (noise(i, ju, 408) - 0.5) * 2000.0 } else { 0.0 };
+                (base_q + walk_q + step).max(0.0)
             }
             Category::CustomApp => match i % 4 {
-                0 => 100_000.0 + ((i * 19 + j as u64 * 23) % 500) as f64 * 1_000.0,
-                1 => 50.0 + ((i * 7 + j as u64 * 3) % 200) as f64,
-                2 => (i % 500) as f64 * 10.0 + j as f64 * 2.0,
-                _ => 5.0 + ((i * 31 + j as u64 * 17) % 100) as f64 * 0.1,
+                0 => {
+                    // GC pause (ns): mostly small, occasional large (STW pauses).
+                    let base_gc = 10_000.0 + offset_a * 100_000.0;
+                    let walk_gc = walk_val * base_gc * 0.3;
+                    // 5% of samples are large pauses (10-100x).
+                    let big_pause =
+                        if noise(i, ju, 409) > 0.95 { base_gc * (10.0 + noise(i, ju, 410) * 90.0) } else { 0.0 };
+                    base_gc + walk_gc + fast_noise * base_gc * 0.1 + big_pause
+                }
+                1 => {
+                    // Queue size: random walk with mean reversion (buffer dynamics).
+                    let base_q = 10.0 + offset_a * 200.0;
+                    // Use stronger mean reversion for queue (stays bounded).
+                    let walk_q = smooth_walk(i, ju, 302, 0.2) * base_q;
+                    (base_q + walk_q + fast_noise * 5.0).max(0.0)
+                }
+                2 => {
+                    // Business counter (orders): monotonic, rate varies by time of day.
+                    let rate = 0.5 + offset_a * 3.0 + diurnal_val * 2.0 + walk_val;
+                    let rate = rate.max(0.05);
+                    offset_b * 50_000.0 + j as f64 * rate + fast_noise
+                }
+                _ => {
+                    // Feature latency (ms): per-series baseline + smooth variation.
+                    let baseline = 2.0 + offset_a * 50.0;
+                    let walk_lat = walk_val * baseline * 0.4;
+                    let diurnal_lat = diurnal_val * baseline * 0.2;
+                    (baseline + walk_lat + diurnal_lat + fast_noise * baseline * 0.05).max(0.1)
+                }
             },
         };
-        out.push(Sample { timestamp_ns: ts, value: base });
+        // Round to realistic precision per metric type. Real exporters report
+        // limited precision, which enables integer-scaling compression codecs.
+        let value = match cat {
+            Category::PodContainer => {
+                if i.is_multiple_of(2) {
+                    round_to(base, 4) // CPU seconds: 4 decimal places
+                } else {
+                    round_to(base, 0) // Memory bytes: integer
+                }
+            }
+            Category::ServiceHttp => {
+                if i.is_multiple_of(2) {
+                    round_to(base, 0) // Request counter: integer
+                } else {
+                    round_to(base, 2) // Latency ms: 2 decimal places
+                }
+            }
+            Category::NodeInfra => round_to(base, 0),      // Bytes: integer
+            Category::NamespaceQuota => round_to(base, 0), // Quota: integer
+            Category::CustomApp => match i % 4 {
+                0 => round_to(base, 0), // GC pause ns: integer
+                1 => round_to(base, 0), // Queue size: integer
+                2 => round_to(base, 0), // Business counter: integer
+                _ => round_to(base, 2), // Feature latency ms: 2 decimals
+            },
+        };
+        out.push(Sample { timestamp_ns: ts, value });
     }
 }

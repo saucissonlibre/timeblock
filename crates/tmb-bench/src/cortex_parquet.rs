@@ -94,6 +94,15 @@ fn writer_props() -> WriterProperties {
         .build()
 }
 
+fn chunks_writer_props() -> WriterProperties {
+    WriterProperties::builder()
+        .set_writer_version(WriterVersion::PARQUET_2_0)
+        .set_compression(Compression::ZSTD(ZstdLevel::try_new(3).unwrap()))
+        .set_statistics_enabled(EnabledStatistics::Page)
+        .set_dictionary_enabled(false) // don't dictionary-encode binary chunk blobs
+        .build()
+}
+
 /// Write the labels file: one row per series, sorted by metric name.
 pub fn write_labels_file(cfg: &K8sConfig, path: &std::path::Path) -> Result<u64, Box<dyn std::error::Error>> {
     let keys = collect_label_keys(cfg);
@@ -232,7 +241,7 @@ pub fn write_chunks_file(cfg: &K8sConfig, path: &std::path::Path) -> Result<u64,
     }
 
     let file = std::fs::File::create(path)?;
-    let mut writer = ArrowWriter::try_new(file, schema.clone(), Some(writer_props()))?;
+    let mut writer = ArrowWriter::try_new(file, schema.clone(), Some(chunks_writer_props()))?;
 
     let mut arrays: Vec<ArrayRef> = vec![Arc::new(Int64Array::from(s_hash))];
     for col in &data_cols {

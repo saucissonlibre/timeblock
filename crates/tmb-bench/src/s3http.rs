@@ -208,9 +208,6 @@ pub async fn measure_tmb_requests(cfg: &K8sConfig) -> FormatQueryStats {
 // Cortex-style Parquet: modelled S3 request pattern (two-file layout)
 // ---------------------------------------------------------------------------
 
-/// S3 coalescing gap used by the object_store crate (matches AWS SDK default).
-const COALESCE_GAP_BYTES: u64 = 1 << 20; // 1 MiB
-
 /// Model Cortex-style Parquet S3 requests for a label-filtered query.
 ///
 /// Access pattern for `service.name = "svc-001"`:
@@ -266,28 +263,29 @@ pub fn model_cortex_parquet_requests(
         bytes_read += matching_bytes;
     } else {
         // Matching series are scattered across the file.
-        // Model S3 coalescing: ranges within COALESCE_GAP_BYTES merge into one GET.
         //
-        // Average gap between consecutive matching series (in bytes):
-        let avg_gap_bytes = if matching_series > 1 { chunks_size / matching_series } else { chunks_size };
+        // A well-designed query engine issues targeted range reads at Parquet
+        // page granularity, NOT naive S3 coalescing that would read the entire
+        // file. We model page-level reads: Parquet targets ~256 KB pages, so
+        // each page holds ~256KB / chunks_row_bytes series. Matching series
+        // within the same page share one GET. The expected number of distinct
+        // pages hit follows a birthday-paradox occupancy model.
+        const PAGE_BYTES: u64 = 256 * 1024;
+        let rows_per_page = (PAGE_BYTES / chunks_row_bytes.max(1)).max(1);
+        let total_pages = num_series.div_ceil(rows_per_page).max(1);
 
-        if avg_gap_bytes <= COALESCE_GAP_BYTES {
-            // Dense enough that coalescing merges everything into few large GETs.
-            // The span from first to last match is ~the whole file.
-            // Number of GETs ≈ span / coalesce_gap, but coalescing is greedy:
-            // consecutive ranges within gap merge. With avg_gap < gap, most merge.
-            // Estimate: ceil(span / (gap + avg_match_size)) roughly.
-            let span = chunks_size;
-            let effective_segment = COALESCE_GAP_BYTES + chunks_row_bytes;
-            let num_gets = span.div_ceil(effective_segment).max(1);
-            requests += num_gets;
-            // Overfetch: we read the entire span, not just matching bytes.
-            bytes_read += span;
+        let p = 1.0 / total_pages as f64;
+        let pages_hit = if matching_series > 0 {
+            (total_pages as f64 * (1.0 - (1.0 - p).powi(matching_series as i32))).ceil() as u64
         } else {
-            // Sparse enough that each match is its own GET.
-            requests += matching_series;
-            bytes_read += matching_series * chunks_row_bytes;
-        }
+            0
+        };
+        let pages_hit = pages_hit.max(1).min(total_pages);
+
+        requests += pages_hit;
+        // Each page read fetches the full compressed page (overfetch within page).
+        let page_file_bytes = chunks_size / total_pages;
+        bytes_read += pages_hit * page_file_bytes;
     }
 
     let _ = labels_row_bytes;

@@ -6,13 +6,12 @@
 //! cargo run --release -p tmb-bench -- k8s   [--series 50000] [--samples 240]
 //! ```
 
+mod cortex_parquet;
 mod generator;
 mod k8s_generator;
-mod k8s_parquet;
 mod parquet;
 mod s3http;
 mod tsdb;
-mod vortex_model;
 
 use std::sync::Arc;
 use std::time::Instant;
@@ -49,7 +48,7 @@ enum Command {
         samples: usize,
     },
     /// Full k8s observability benchmark: size + S3 HTTP requests across
-    /// .tmb, Parquet, Vortex, and TSDB for a realistic 1h / 50k-series dataset.
+    /// .tmb, Cortex-style Parquet, and TSDB for a realistic 1h / 50k-series dataset.
     K8s {
         #[arg(long, default_value_t = 50_000)]
         series: usize,
@@ -122,7 +121,6 @@ async fn cmd_scan(series: usize, samples: usize) {
     let reader = BlockReader::open(store, path, ReadOptions::default()).await.unwrap();
     println!();
 
-    // Benchmark: get all series for a single label value (e.g. service.name = "svc-00").
     let filters: Vec<(&str, AttrKey, AttrOp)> = vec![
         ("service.name = svc-00", AttrKey::new(AttrScope::Resource, "service.name"), AttrOp::Eq("svc-00".into())),
         ("namespace = ns-00", AttrKey::new(AttrScope::Resource, "k8s.namespace.name"), AttrOp::Eq("ns-00".into())),
@@ -139,7 +137,6 @@ async fn cmd_scan(series: usize, samples: usize) {
     println!("{}", "-".repeat(76));
     for (label, key, op) in &filters {
         let q = ScanQuery { attr_filters: vec![AttrFilter { key: key.clone(), op: op.clone() }], ..Default::default() };
-        // Warmup + 3 timed runs.
         let _ = reader.scan(&q).await.unwrap();
         let mut best_ms = f64::MAX;
         let mut total_rows = 0usize;
@@ -202,17 +199,19 @@ async fn cmd_k8s(series: usize, samples: usize) {
     let tmb_size = tmb_bytes.len() as u64;
     println!(".tmb   : {} ({} bytes)  write: {} ms", fmt_bytes(tmb_size), tmb_size, t.elapsed().as_millis());
 
-    // Parquet
+    // Cortex-style Parquet (two files: labels + chunks)
     let t = Instant::now();
-    let tmp = std::env::temp_dir().join("tmb-bench-k8s.parquet");
-    let pq_stats = k8s_parquet::write_parquet(&cfg, &tmp).unwrap();
-    let pq_size = pq_stats.bytes;
-    println!("parquet: {} ({} bytes)  write: {} ms", fmt_bytes(pq_size), pq_size, t.elapsed().as_millis());
-
-    // Vortex (modelled: Rust API too immature for direct measurement)
-    let vx_stats = vortex_model::model_vortex_size(&cfg, pq_size);
-    let vx_size = vx_stats.bytes;
-    println!("vortex : {} ({} bytes)  [modelled: 0.85x Parquet, see vortex_model.rs]", fmt_bytes(vx_size), vx_size);
+    let cortex_stats = cortex_parquet::write_cortex_parquet(&cfg).unwrap();
+    println!(
+        "parquet: {} ({} bytes)  write: {} ms  [labels={}, chunks={}]",
+        fmt_bytes(cortex_stats.total_bytes),
+        cortex_stats.total_bytes,
+        t.elapsed().as_millis(),
+        fmt_bytes(cortex_stats.labels_bytes),
+        fmt_bytes(cortex_stats.chunks_bytes),
+    );
+    println!("         (Cortex/Mimir proposal layout: labels file = 1 row/series sorted by metric name,");
+    println!("          chunks file = Gorilla-encoded chunk bytes in time-sliced columns)");
 
     // TSDB (modelled)
     let t = Instant::now();
@@ -230,31 +229,27 @@ async fn cmd_k8s(series: usize, samples: usize) {
     println!();
 
     // Size ratio table.
-    println!("{:<12} {:>12} {:>12} {:>10}", "format", "size", "bytes/row", "vs .tmb");
-    println!("{}", "-".repeat(50));
+    println!("{:<20} {:>12} {:>12} {:>10}", "format", "size", "bytes/row", "vs .tmb");
+    println!("{}", "-".repeat(58));
     let bpr = |s: u64| s as f64 / total_rows as f64;
-    println!("{:<12} {:>12} {:>12.2} {:>10.3}x", ".tmb", fmt_bytes(tmb_size), bpr(tmb_size), 1.0);
+    println!("{:<20} {:>12} {:>12.2} {:>10.3}x", ".tmb", fmt_bytes(tmb_size), bpr(tmb_size), 1.0);
     println!(
-        "{:<12} {:>12} {:>12.2} {:>10.3}x",
-        "parquet",
-        fmt_bytes(pq_size),
-        bpr(pq_size),
-        pq_size as f64 / tmb_size as f64
+        "{:<20} {:>12} {:>12.2} {:>10.3}x",
+        "parquet (Cortex)",
+        fmt_bytes(cortex_stats.total_bytes),
+        bpr(cortex_stats.total_bytes),
+        cortex_stats.total_bytes as f64 / tmb_size as f64
     );
     println!(
-        "{:<12} {:>12} {:>12.2} {:>10.3}x",
-        "vortex*",
-        fmt_bytes(vx_size),
-        bpr(vx_size),
-        vx_size as f64 / tmb_size as f64
-    );
-    println!(
-        "{:<12} {:>12} {:>12.2} {:>10.3}x",
-        "tsdb",
+        "{:<20} {:>12} {:>12.2} {:>10.3}x",
+        "tsdb (modelled)",
         fmt_bytes(tsdb_stats.total_bytes),
         bpr(tsdb_stats.total_bytes),
         tsdb_stats.total_bytes as f64 / tmb_size as f64
     );
+    println!();
+    println!("Note: Vortex is not included — the Vortex Rust API (v0.99) is not mature");
+    println!("enough for external use (requires non-public session internals).");
     println!();
 
     // --- S3 HTTP request comparison ---
@@ -266,7 +261,7 @@ async fn cmd_k8s(series: usize, samples: usize) {
     let tmb_query_stats = s3http::measure_tmb_requests(&cfg).await;
 
     // Other formats: modelled.
-    let other_stats = s3http::model_all_formats(&cfg, pq_size, if vx_size > 0 { vx_size } else { pq_size });
+    let other_stats = s3http::model_all_formats(&cfg, cortex_stats.labels_bytes, cortex_stats.chunks_bytes);
 
     // Print combined table.
     let all_stats: Vec<&s3http::FormatQueryStats> =
@@ -303,7 +298,21 @@ async fn cmd_k8s(series: usize, samples: usize) {
     for fs in &all_stats {
         if let Some(q) = fs.queries.first() {
             println!(
-                "  {:<16} {:>5} HTTP requests, {:>8.1} MB read, {} series / {} rows matched",
+                "  {:<20} {:>5} HTTP requests, {:>8.1} MB read, {} series / {} rows matched",
+                fs.format,
+                q.http_requests,
+                q.bytes_read as f64 / 1e6,
+                q.matching_series,
+                q.matching_rows,
+            );
+        }
+    }
+    println!();
+    println!("--- Summary: 'metric = container_cpu_usage_seconds' (matches Cortex sort order) ---");
+    for fs in &all_stats {
+        if let Some(q) = fs.queries.last() {
+            println!(
+                "  {:<20} {:>5} HTTP requests, {:>8.1} MB read, {} series / {} rows matched",
                 fs.format,
                 q.http_requests,
                 q.bytes_read as f64 / 1e6,

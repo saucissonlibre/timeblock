@@ -1,9 +1,13 @@
 //! S3 HTTP request counting for label-filtered series queries.
 //!
 //! Measures real request counts for `.tmb` (via `CountingObjectStore` + `BlockReader`)
-//! and models the request patterns for Parquet, Vortex, and TSDB based on how
-//! typical query engines (DataFusion/Athena for columnar, Thanos for TSDB) access
-//! each format on S3.
+//! and models the request patterns for Cortex-style Parquet and TSDB based on
+//! how those systems actually access object storage.
+//!
+//! The Parquet model follows the Cortex/Mimir Parquet-based Storage proposal
+//! (April 2025): two files per block — a labels file (one row per series,
+//! sorted by metric name) and a chunks file (same row order, Gorilla-encoded
+//! chunk bytes in time-sliced columns).
 //!
 //! Query pattern modelled: "get all series where <label> = <value>", returning
 //! (timestamp, value) pairs for matching series — the classic observability query.
@@ -42,6 +46,10 @@ pub struct QueryDef {
     pub op: AttrOp,
     /// Expected fraction of series matching (for modelling other formats).
     pub selectivity: f64,
+    /// Whether this query matches the Cortex sort order (metric name).
+    /// Queries matching the sort order have contiguous matching series;
+    /// others are scattered across the file.
+    pub matches_sort_order: bool,
 }
 
 fn rk(name: &str) -> AttrKey {
@@ -56,42 +64,49 @@ pub fn standard_queries() -> Vec<QueryDef> {
             key: rk("service.name"),
             op: AttrOp::Eq("svc-001".into()),
             selectivity: 1.0 / 80.0,
+            matches_sort_order: false,
         },
         QueryDef {
             label: "namespace = ns-00".into(),
             key: rk("k8s.namespace.name"),
             op: AttrOp::Eq("ns-00".into()),
             selectivity: 1.0 / 20.0,
+            matches_sort_order: false,
         },
         QueryDef {
             label: "cluster = c0".into(),
             key: rk("k8s.cluster.name"),
             op: AttrOp::Eq("c0".into()),
             selectivity: 1.0 / 3.0,
+            matches_sort_order: false,
         },
         QueryDef {
             label: "node = node-000".into(),
             key: rk("k8s.node.name"),
             op: AttrOp::Eq("node-000".into()),
             selectivity: 1.0 / 120.0,
+            matches_sort_order: false,
         },
         QueryDef {
             label: "service.name =~ svc-00[12]".into(),
             key: rk("service.name"),
             op: AttrOp::Regex("svc-00[12]".into()),
             selectivity: 2.0 / 80.0,
+            matches_sort_order: false,
         },
         QueryDef {
             label: "pod exists (all series)".into(),
             key: rk("k8s.pod.name"),
             op: AttrOp::Exists,
-            selectivity: 0.86, // most categories have pod name
+            selectivity: 0.86,
+            matches_sort_order: false,
         },
         QueryDef {
             label: "metric = container_cpu_usage_seconds".into(),
             key: rk("__metric__"),
             op: AttrOp::Eq("container_cpu_usage_seconds".into()),
-            selectivity: 0.19, // ~19% of series
+            selectivity: 0.19,
+            matches_sort_order: true, // sorted by metric name!
         },
     ]
 }
@@ -122,7 +137,6 @@ pub async fn measure_tmb_requests(cfg: &K8sConfig) -> FormatQueryStats {
     let mut results = Vec::new();
 
     for qdef in &queries {
-        // Skip metric-name pseudo-filter for .tmb (handled via ScanQuery.metric_names).
         if qdef.key.name == "__metric__" {
             let metric_name = match &qdef.op {
                 AttrOp::Eq(v) => v.clone(),
@@ -191,112 +205,92 @@ pub async fn measure_tmb_requests(cfg: &K8sConfig) -> FormatQueryStats {
 }
 
 // ---------------------------------------------------------------------------
-// Parquet: modelled S3 request pattern
+// Cortex-style Parquet: modelled S3 request pattern (two-file layout)
 // ---------------------------------------------------------------------------
 
-/// Model Parquet S3 requests for a label-filtered query.
+/// S3 coalescing gap used by the object_store crate (matches AWS SDK default).
+const COALESCE_GAP_BYTES: u64 = 1 << 20; // 1 MiB
+
+/// Model Cortex-style Parquet S3 requests for a label-filtered query.
 ///
-/// A query engine (DataFusion, Athena, etc.) accessing Parquet on S3:
-/// 1. Suffix GET for footer (contains all column chunk metadata + statistics)
-/// 2. For the filter column: read dictionary page + data pages.
-///    With min/max statistics on dictionary-encoded columns, the engine can
-///    prune row groups whose dictionary doesn't contain the target value.
-///    But for an equality filter, it typically must read the filter column's
-///    data pages for ALL row groups (no bloom filter by default).
-/// 3. For matching row groups: read projected columns (timestamp, value, hash).
+/// Access pattern for `service.name = "svc-001"`:
 ///
-/// Row group size = 131072 rows (same as the benchmark writer).
-pub fn model_parquet_requests(cfg: &K8sConfig, file_size: u64, selectivity: f64) -> (u64, u64) {
-    let total_rows = (cfg.series * cfg.samples_per_series) as u64;
-    let row_group_rows: u64 = 131_072;
-    let num_row_groups = total_rows.div_ceil(row_group_rows);
+/// 1. Labels file footer (1 suffix GET) — schema + row group statistics
+/// 2. Labels file data (1 range GET) — the entire labels file is small
+///    (50k rows, dictionary-encoded), fits in one read. Filter is applied
+///    in-memory to find matching series IDs.
+/// 3. Chunks file footer (1 suffix GET)
+/// 4. Chunks file data for matching series only:
+///    - If the query matches the sort order (metric name): matching series
+///      are contiguous → 1-2 range GETs.
+///    - Otherwise: matching series are scattered. Each matching series needs
+///      a range GET for its chunk bytes, but S3 coalescing merges nearby
+///      ranges (1 MiB gap). The number of resulting GETs depends on the
+///      density of matching series.
+///
+/// Returns (requests, bytes_read).
+pub fn model_cortex_parquet_requests(
+    cfg: &K8sConfig,
+    labels_size: u64,
+    chunks_size: u64,
+    selectivity: f64,
+    matches_sort_order: bool,
+) -> (u64, u64) {
+    let num_series = cfg.series as u64;
+    let matching_series = (num_series as f64 * selectivity).max(1.0) as u64;
 
-    // Rough bytes per row group (file is evenly distributed across row groups).
-    let bytes_per_rg = file_size / num_row_groups.max(1);
+    // Bytes per series row in each file.
+    let labels_row_bytes = labels_size / num_series.max(1);
+    let chunks_row_bytes = chunks_size / num_series.max(1);
 
-    // Number of attribute columns + core columns in the wide layout.
-    let num_cols = 6 + k8s_generator::all_attr_keys(cfg.series).len() as u64;
+    // --- Labels file access ---
+    // Footer: small suffix GET.
+    let labels_footer = 8_192u64;
+    // Data: read the entire labels file (it's small — 50k dictionary-encoded rows).
+    // With page-level statistics and sorting by metric name, a metric-name query
+    // could skip some row groups, but for simplicity we read the whole file.
+    // The labels file is typically 1 row group at this scale.
+    let mut requests: u64 = 2; // footer + data
+    let mut bytes_read: u64 = labels_footer + labels_size;
 
-    // 1. Footer: suffix GET (~8 bytes + footer length, typically < 1 MB for this size).
-    let footer_bytes = (file_size / 100).clamp(8_192, 1_000_000);
-    let mut requests: u64 = 1;
-    let mut bytes_read: u64 = footer_bytes;
+    // --- Chunks file access ---
+    let chunks_footer = 8_192u64;
+    requests += 1; // chunks footer
+    bytes_read += chunks_footer;
 
-    // 2. Filter column scan: read the filter column's chunk from every row group.
-    //    Column chunks for the same column across row groups are NOT contiguous
-    //    (separated by other columns), so each is a separate range GET.
-    //    Filter column is ~1/num_cols of the data.
-    let filter_col_bytes_per_rg = bytes_per_rg / num_cols;
-    requests += num_row_groups;
-    bytes_read += filter_col_bytes_per_rg * num_row_groups;
-
-    // 3. Projected columns for matching row groups.
-    //    Matching rows are spread across row groups proportional to selectivity.
-    //    With random distribution, nearly all row groups have at least one match
-    //    unless selectivity is very low.
-    let matching_row_groups = if selectivity * row_group_rows as f64 >= 1.0 {
-        num_row_groups
+    if matches_sort_order {
+        // Matching series are contiguous (sorted by metric name).
+        // Read one contiguous range covering all matching series.
+        let matching_bytes = matching_series * chunks_row_bytes;
+        requests += 1;
+        bytes_read += matching_bytes;
     } else {
-        (selectivity * total_rows as f64).ceil() as u64
-    };
-    // Project 3 core columns: timestamp_ns, value, series_hash.
-    let projected_cols = 3u64;
-    requests += matching_row_groups * projected_cols;
-    bytes_read += (bytes_per_rg / num_cols) * projected_cols * matching_row_groups;
+        // Matching series are scattered across the file.
+        // Model S3 coalescing: ranges within COALESCE_GAP_BYTES merge into one GET.
+        //
+        // Average gap between consecutive matching series (in bytes):
+        let avg_gap_bytes = if matching_series > 1 { chunks_size / matching_series } else { chunks_size };
 
-    (requests, bytes_read)
-}
+        if avg_gap_bytes <= COALESCE_GAP_BYTES {
+            // Dense enough that coalescing merges everything into few large GETs.
+            // The span from first to last match is ~the whole file.
+            // Number of GETs ≈ span / coalesce_gap, but coalescing is greedy:
+            // consecutive ranges within gap merge. With avg_gap < gap, most merge.
+            // Estimate: ceil(span / (gap + avg_match_size)) roughly.
+            let span = chunks_size;
+            let effective_segment = COALESCE_GAP_BYTES + chunks_row_bytes;
+            let num_gets = span.div_ceil(effective_segment).max(1);
+            requests += num_gets;
+            // Overfetch: we read the entire span, not just matching bytes.
+            bytes_read += span;
+        } else {
+            // Sparse enough that each match is its own GET.
+            requests += matching_series;
+            bytes_read += matching_series * chunks_row_bytes;
+        }
+    }
 
-// ---------------------------------------------------------------------------
-// Vortex: modelled S3 request pattern
-// ---------------------------------------------------------------------------
-
-/// Model Vortex S3 requests for a label-filtered query.
-///
-/// Vortex layout is similar to Parquet (column chunks + footer), but:
-/// - Zone maps (min/max per chunk) enable chunk-level pruning for range filters
-/// - Dictionary-encoded columns store the dictionary once per file
-/// - For equality filters on dictionary columns: read dictionary + indexes
-///
-/// Vortex typically uses larger chunks than Parquet row groups, so fewer
-/// range GETs are needed. We model 8 MB chunks (Vortex default target).
-pub fn model_vortex_requests(cfg: &K8sConfig, file_size: u64, selectivity: f64) -> (u64, u64) {
-    let total_rows = (cfg.series * cfg.samples_per_series) as u64;
-    let num_cols = 6 + k8s_generator::all_attr_keys(cfg.series).len() as u64;
-
-    // Vortex targets ~8 MB per chunk for column data.
-    let bytes_per_row = file_size / total_rows.max(1);
-    let rows_per_chunk = (8 * 1024 * 1024) / bytes_per_row.max(1);
-    let num_chunks = total_rows.div_ceil(rows_per_chunk.max(1));
-
-    // 1. Footer: suffix GET (Vortex footer is compact, ~64 KB typical).
-    let footer_bytes = 65_536u64;
-    let mut requests: u64 = 1;
-    let mut bytes_read: u64 = footer_bytes;
-
-    // 2. Filter column: with zone maps + dictionary encoding, Vortex can prune
-    //    chunks whose dictionary doesn't contain the value. For an equality filter
-    //    on a low-cardinality column, only chunks containing that value are read.
-    //    Model: read the dictionary (1 GET) + matching chunks' indexes.
-    let dict_bytes = 4_096u64; // dictionary for ~80 services is tiny
-    requests += 1; // dictionary GET
-    bytes_read += dict_bytes;
-
-    // For matching chunks, read the filter column's index/data.
-    let matching_chunks = if selectivity * rows_per_chunk as f64 >= 1.0 {
-        num_chunks
-    } else {
-        (selectivity * total_rows as f64 / rows_per_chunk as f64).ceil() as u64
-    };
-    let col_bytes_per_chunk = (file_size - footer_bytes) / num_cols / num_chunks.max(1);
-    requests += matching_chunks;
-    bytes_read += col_bytes_per_chunk * matching_chunks;
-
-    // 3. Projected columns for matching chunks.
-    let projected_cols = 3u64;
-    requests += matching_chunks * projected_cols;
-    bytes_read += col_bytes_per_chunk * projected_cols * matching_chunks;
-
+    let _ = labels_row_bytes;
     (requests, bytes_read)
 }
 
@@ -304,16 +298,16 @@ pub fn model_vortex_requests(cfg: &K8sConfig, file_size: u64, selectivity: f64) 
 // TSDB: modelled via Thanos Store Gateway pattern (in tsdb.rs)
 // ---------------------------------------------------------------------------
 
-pub fn model_all_formats(cfg: &K8sConfig, parquet_size: u64, vortex_size: u64) -> Vec<FormatQueryStats> {
+pub fn model_all_formats(cfg: &K8sConfig, labels_size: u64, chunks_size: u64) -> Vec<FormatQueryStats> {
     let queries = standard_queries();
-    let tsdb_stats = tsdb::model_tsdb_block(cfg);
     let mut results = Vec::new();
 
-    // Parquet.
+    // Cortex-style Parquet.
     {
         let mut qs = Vec::new();
         for qdef in &queries {
-            let (reqs, bytes) = model_parquet_requests(cfg, parquet_size, qdef.selectivity);
+            let (reqs, bytes) =
+                model_cortex_parquet_requests(cfg, labels_size, chunks_size, qdef.selectivity, qdef.matches_sort_order);
             let matching_series = (cfg.series as f64 * qdef.selectivity) as usize;
             let matching_rows = matching_series * cfg.samples_per_series;
             qs.push(QueryResult {
@@ -324,25 +318,7 @@ pub fn model_all_formats(cfg: &K8sConfig, parquet_size: u64, vortex_size: u64) -
                 bytes_read: bytes,
             });
         }
-        results.push(FormatQueryStats { format: "Parquet".into(), queries: qs });
-    }
-
-    // Vortex.
-    {
-        let mut qs = Vec::new();
-        for qdef in &queries {
-            let (reqs, bytes) = model_vortex_requests(cfg, vortex_size, qdef.selectivity);
-            let matching_series = (cfg.series as f64 * qdef.selectivity) as usize;
-            let matching_rows = matching_series * cfg.samples_per_series;
-            qs.push(QueryResult {
-                label: qdef.label.clone(),
-                matching_series,
-                matching_rows,
-                http_requests: reqs,
-                bytes_read: bytes,
-            });
-        }
-        results.push(FormatQueryStats { format: "Vortex".into(), queries: qs });
+        results.push(FormatQueryStats { format: "Parquet (Cortex)".into(), queries: qs });
     }
 
     // TSDB (Thanos on S3).
@@ -363,6 +339,5 @@ pub fn model_all_formats(cfg: &K8sConfig, parquet_size: u64, vortex_size: u64) -
         results.push(FormatQueryStats { format: "TSDB (Thanos)".into(), queries: qs });
     }
 
-    let _ = tsdb_stats;
     results
 }

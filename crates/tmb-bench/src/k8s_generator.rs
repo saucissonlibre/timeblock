@@ -251,14 +251,3 @@ pub fn samples(i: u64, n: usize, total: usize, out: &mut Vec<Sample>) {
         out.push(Sample { timestamp_ns: ts, value: base });
     }
 }
-
-/// All distinct attribute keys across the dataset, sorted.
-pub fn all_attr_keys(total: usize) -> Vec<AttrKey> {
-    let mut keys = std::collections::BTreeSet::new();
-    for i in 0..total as u64 {
-        for k in descriptor(i, total).attrs.keys() {
-            keys.insert(k.clone());
-        }
-    }
-    keys.into_iter().collect()
-}

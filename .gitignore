@@ -5,3 +5,9 @@ Cargo.lock
 .DS_Store
 /.scratch
 __pycache__/
+
+# Zig build artifacts
+zig/.zig-cache/
+zig/zig-pkg/
+zig/zig-out/
+zig/zigbuild.sh

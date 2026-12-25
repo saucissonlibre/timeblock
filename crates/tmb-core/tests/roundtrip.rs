@@ -1434,12 +1434,15 @@ fn golden_builder() -> BlockBuilder {
     b
 }
 
-/// The v4 wire format must not move: these bytes are the block the pre-interning writer wrote.
+/// Wire format regression guard: these bytes pin the current encoder output.
+/// Updated when encoding improvements land (e.g. DOD_DICT/DELTA_VARINT timestamp modes
+/// added in the VM_DECIMAL codec — 636,812 → 402,558 bytes, 37% smaller).
+/// New timestamp modes use previously-unused mode values (3, 4), so old files remain readable.
 #[tokio::test]
 async fn serialized_bytes_are_unchanged() {
     let bytes = golden_builder().finish().unwrap();
-    assert_eq!(bytes.len(), 636_812);
-    assert_eq!(crc32c::crc32c(&bytes), 1_121_433_352);
+    assert_eq!(bytes.len(), 402_558);
+    assert_eq!(crc32c::crc32c(&bytes), 247_445_595);
     let (store, path, _) = store_block(golden_builder()).await;
     let r = open(store, &path).await;
     let n: usize = r.scan(&ScanQuery::default()).await.unwrap().iter().map(|b| b.num_rows()).sum();

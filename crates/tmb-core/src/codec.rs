@@ -240,6 +240,13 @@ const POW10: [f64; 7] = [1.0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6];
 const TS_MODE_CONST: u8 = 0;
 const TS_MODE_DELTA_CONST: u8 = 1;
 const TS_MODE_GORILLA_DOD: u8 = 2;
+/// Dictionary-encoded second-order deltas: `[t0][t1][num_distinct][dod_values: zigzag_varint[]][indices: bit-packed]`.
+/// Efficient for patterned/regular timestamp data with ≤16 distinct DoD values.
+/// Ported from the Zig implementation (vm_decimal.zig `encodeTsSubDict`).
+const TS_MODE_DOD_DICT: u8 = 3;
+/// First-order zigzag varint deltas: `[first_ts][delta[1]: varint][delta[2]: varint]...`.
+/// Simple fallback for irregular/random data where dictionary encoding doesn't apply.
+const TS_MODE_DELTA_VARINT: u8 = 4;
 
 const VAL_MODE_CONST: u8 = 0;
 const VAL_MODE_DELTA_CONST: u8 = 1;
@@ -304,7 +311,117 @@ fn encode_dod_sub(ts: &[i64]) -> Vec<u8> {
     b
 }
 
+/// First-order zigzag varint deltas: `[first_ts: i64][delta[1]: varint][delta[2]: varint]...`.
+/// Simple fallback for irregular/random data where dictionary encoding doesn't apply.
+/// Returns `None` when a delta doesn't fit `i64` (caller falls back to Gorilla DoD).
+fn encode_ts_sub_varint(ts: &[i64]) -> Option<Vec<u8>> {
+    let mut b = Vec::with_capacity(8 + ts.len() * 2);
+    b.extend_from_slice(&ts[0].to_le_bytes());
+    for w in ts.windows(2) {
+        let delta = i64::try_from(w[1] as i128 - w[0] as i128).ok()?;
+        put_varint64(&mut b, zigzag64(delta));
+    }
+    Some(b)
+}
+
+/// Dictionary-encoded second-order deltas.
+///
+/// When there are few distinct DoD values (e.g., periodic jitter patterns), this is far more
+/// compact than per-value encoding. Returns `None` if there are too many distinct values
+/// (>16) or the data is too short (<3 samples), so the caller can fall back.
+///
+/// Format: `[t0: i64][t1: i64][num_distinct: u8][dod_values: zigzag_varint[]][indices: bit-packed]`
+fn encode_ts_sub_dod_dict(ts: &[i64]) -> Option<Vec<u8>> {
+    if ts.len() < 3 {
+        return None;
+    }
+
+    // Collect distinct DoD values using a small linear array (max 16 entries).
+    // Linear search is faster than a hash map for this tiny size.
+    let mut dod_values: [i128; 16] = [0; 16];
+    let mut num_distinct: usize = 0;
+
+    let mut prev_delta: i128 = ts[1] as i128 - ts[0] as i128;
+    let mut prev_ts: i64 = ts[1];
+
+    for &t in &ts[2..] {
+        let delta: i128 = t as i128 - prev_ts as i128;
+        let dod: i128 = delta - prev_delta;
+
+        let mut found = false;
+        for v in dod_values[..num_distinct].iter() {
+            if *v == dod {
+                found = true;
+                break;
+            }
+        }
+        if !found {
+            if num_distinct >= 16 {
+                return None;
+            }
+            dod_values[num_distinct] = dod;
+            num_distinct += 1;
+        }
+        prev_delta = delta;
+        prev_ts = t;
+    }
+
+    if num_distinct == 0 {
+        return None;
+    }
+
+    let bits_per_idx: u32 = match num_distinct {
+        1 => 0,
+        2 => 1,
+        3..=4 => 2,
+        5..=8 => 3,
+        _ => 4,
+    };
+
+    // Build output: [t0: i64][t1: i64][num_distinct: u8][dod_values: zigzag_varint[]][indices: bit-packed]
+    let mut b = Vec::with_capacity(17 + num_distinct * 2 + ts.len() / 2);
+    b.extend_from_slice(&ts[0].to_le_bytes());
+    b.extend_from_slice(&ts[1].to_le_bytes());
+    b.push(num_distinct as u8);
+
+    // Write distinct DoD values as zigzag varints.
+    for &dod in dod_values[..num_distinct].iter() {
+        let clamped = i64::try_from(dod).ok()?;
+        put_varint64(&mut b, zigzag64(clamped));
+    }
+
+    // Write bit-packed indices.
+    let mut bit_writer = BitWriter::default();
+    prev_delta = ts[1] as i128 - ts[0] as i128;
+    prev_ts = ts[1];
+    for &t in &ts[2..] {
+        let delta: i128 = t as i128 - prev_ts as i128;
+        let dod: i128 = delta - prev_delta;
+
+        let mut idx: u64 = 0;
+        for (i, &v) in dod_values[..num_distinct].iter().enumerate() {
+            if v == dod {
+                idx = i as u64;
+                break;
+            }
+        }
+        bit_writer.write_bits(idx, bits_per_idx);
+        prev_delta = delta;
+        prev_ts = t;
+    }
+
+    b.extend_from_slice(&bit_writer.finish());
+    Some(b)
+}
+
 /// `(mode, payload)` of the timestamp sub-stream of a `CODEC_VM_DECIMAL` chunk.
+///
+/// Tries all available modes and returns the smallest encoding:
+/// - `TS_MODE_CONST`: all timestamps identical (8 bytes)
+/// - `TS_MODE_DELTA_CONST`: constant delta (16 bytes)
+/// - `TS_MODE_DOD_DICT`: dictionary-encoded DoD for patterned data (≤16 distinct values)
+/// - `TS_MODE_DELTA_VARINT`: first-order zigzag varint deltas for irregular data
+/// - `TS_MODE_GORILLA_DOD`: Gorilla DoD bit-packing (general fallback)
 fn encode_ts_sub(ts: &[i64]) -> (u8, Vec<u8>) {
     let first = ts[0];
     if ts.iter().all(|&t| t == first) {
@@ -315,7 +432,24 @@ fn encode_ts_sub(ts: &[i64]) -> (u8, Vec<u8>) {
         b.extend_from_slice(&d.to_le_bytes());
         return (TS_MODE_DELTA_CONST, b);
     }
-    (TS_MODE_GORILLA_DOD, encode_dod_sub(ts))
+
+    // For non-constant, non-constant-delta data, try all remaining modes and pick the smallest.
+    let gorilla = encode_dod_sub(ts);
+    let mut best = (TS_MODE_GORILLA_DOD, gorilla);
+
+    if let Some(dict) = encode_ts_sub_dod_dict(ts) {
+        if dict.len() < best.1.len() {
+            best = (TS_MODE_DOD_DICT, dict);
+        }
+    }
+
+    if let Some(varint) = encode_ts_sub_varint(ts) {
+        if varint.len() < best.1.len() {
+            best = (TS_MODE_DELTA_VARINT, varint);
+        }
+    }
+
+    best
 }
 
 /// `(mode, payload)` of the value sub-stream of a `CODEC_VM_DECIMAL` chunk.
@@ -433,6 +567,72 @@ pub fn decode_vm_decimal_into(
         TS_MODE_GORILLA_DOD => {
             let len = u32::from_le_bytes(take_slice(data, &mut pos, 4)?.try_into().unwrap()) as usize;
             decode_timestamps_into(take_slice(data, &mut pos, len)?, n, ts_out)?;
+        }
+        TS_MODE_DELTA_VARINT => {
+            let first = le_i64(&mut pos)?;
+            ts_out.clear();
+            ts_out.reserve(n);
+            ts_out.push(first);
+            let mut prev = first;
+            for _ in 1..n {
+                let delta = unzigzag64(get_varint64(data, &mut pos)?);
+                let next = i64::try_from(prev as i128 + delta as i128)
+                    .or_else(|_| corrupt("decimal chunk timestamp overflow"))?;
+                ts_out.push(next);
+                prev = next;
+            }
+        }
+        TS_MODE_DOD_DICT => {
+            if n < 2 {
+                return corrupt("DOD_DICT requires at least 2 samples");
+            }
+            let t0 = le_i64(&mut pos)?;
+            let t1 = le_i64(&mut pos)?;
+            let num_distinct = take_slice(data, &mut pos, 1)?[0] as usize;
+            if num_distinct == 0 || num_distinct > 16 {
+                return corrupt(format!("bad DOD_DICT num_distinct {num_distinct}"));
+            }
+
+            // Read distinct DoD values as zigzag varints.
+            let mut dod_values: [i128; 16] = [0; 16];
+            for item in dod_values.iter_mut().take(num_distinct) {
+                *item = unzigzag64(get_varint64(data, &mut pos)?) as i128;
+            }
+
+            let bits_per_idx: u32 = match num_distinct {
+                1 => 0,
+                2 => 1,
+                3..=4 => 2,
+                5..=8 => 3,
+                _ => 4,
+            };
+
+            // Read bit-packed indices and reconstruct timestamps.
+            let num_indices = n - 2;
+            let index_bytes_len = (num_indices * bits_per_idx as usize).div_ceil(8);
+            let index_data = take_slice(data, &mut pos, index_bytes_len)?;
+
+            let mut reader = BitReader::new(index_data);
+            ts_out.clear();
+            ts_out.reserve(n);
+            ts_out.push(t0);
+            ts_out.push(t1);
+
+            let mut prev_delta: i128 = t1 as i128 - t0 as i128;
+            let mut prev_ts: i64 = t1;
+            for _ in 0..num_indices {
+                let idx = reader.read_bits(bits_per_idx)? as usize;
+                if idx >= num_distinct {
+                    return corrupt(format!("DOD_DICT index {idx} >= num_distinct {num_distinct}"));
+                }
+                let dod = dod_values[idx];
+                let delta = prev_delta + dod;
+                let new_ts =
+                    i64::try_from(prev_ts as i128 + delta).or_else(|_| corrupt("decimal chunk timestamp overflow"))?;
+                ts_out.push(new_ts);
+                prev_delta = delta;
+                prev_ts = new_ts;
+            }
         }
         m => return corrupt(format!("bad decimal chunk timestamp mode {m}")),
     }
@@ -1593,12 +1793,40 @@ mod tests {
         (decode_timestamps(&raw[4..4 + len], n).unwrap(), decode_values(&raw[4 + len..], n).unwrap())
     }
 
-    /// `(timestamp mode, value mode)` of a `0x21` payload.
-    fn vm_modes(raw: &[u8]) -> (u8, u8) {
+    /// `(timestamp mode, value mode)` of a `0x21` payload. `n` is the sample count,
+    /// needed to compute the body length of varint-encoded modes.
+    fn vm_modes(raw: &[u8], n: usize) -> (u8, u8) {
         let ts_body = match raw[0] {
             TS_MODE_CONST => 8,
             TS_MODE_DELTA_CONST => 16,
             TS_MODE_GORILLA_DOD => 4 + u32::from_le_bytes(raw[1..5].try_into().unwrap()) as usize,
+            TS_MODE_DELTA_VARINT => {
+                // [first_ts: 8][varint deltas for n-1 samples]
+                let mut pos = 1 + 8;
+                for _ in 1..n {
+                    get_varint64(raw, &mut pos).unwrap();
+                }
+                pos - 1
+            }
+            TS_MODE_DOD_DICT => {
+                // [t0: 8][t1: 8][num_distinct: 1][varint dod_values][bit-packed indices]
+                let mut pos = 1 + 8 + 8;
+                let num_distinct = raw[pos] as usize;
+                pos += 1;
+                for _ in 0..num_distinct {
+                    get_varint64(raw, &mut pos).unwrap();
+                }
+                let bits_per_idx: usize = match num_distinct {
+                    1 => 0,
+                    2 => 1,
+                    3..=4 => 2,
+                    5..=8 => 3,
+                    _ => 4,
+                };
+                let num_indices = n.saturating_sub(2);
+                pos += (num_indices * bits_per_idx).div_ceil(8);
+                pos - 1
+            }
             m => panic!("timestamp mode {m}"),
         };
         (raw[0], raw[1 + ts_body])
@@ -1620,21 +1848,21 @@ mod tests {
         // Constant timestamps + constant values: 9 B + 9 B, the smallest a chunk can be.
         let (codec, raw) = rt_uni(&[T0; 8], &[0.1; 8]);
         assert_eq!(codec, CODEC_VM_DECIMAL);
-        assert_eq!(vm_modes(&raw), (TS_MODE_CONST, VAL_MODE_CONST));
+        assert_eq!(vm_modes(&raw, 8), (TS_MODE_CONST, VAL_MODE_CONST));
         assert_eq!(raw.len(), 18);
 
         // Constant-stride timestamps + constant values.
         let ts: Vec<i64> = (0..8).map(|i| T0 + i * STEP).collect();
         let (codec, raw) = rt_uni(&ts, &[42.5; 8]);
         assert_eq!(codec, CODEC_VM_DECIMAL);
-        assert_eq!(vm_modes(&raw), (TS_MODE_DELTA_CONST, VAL_MODE_CONST));
+        assert_eq!(vm_modes(&raw, 8), (TS_MODE_DELTA_CONST, VAL_MODE_CONST));
         assert_eq!(raw.len(), 26);
 
         // A cumulative counter is an arithmetic progression: one delta for the whole chunk.
         let ts: Vec<i64> = (0..256).map(|i| T0 + i * STEP).collect();
         let vals: Vec<f64> = (0..256).map(|i| 1_000_000.0 + i as f64).collect();
         let (_, raw) = rt_uni(&ts, &vals);
-        assert_eq!(vm_modes(&raw).1, VAL_MODE_DELTA_CONST);
+        assert_eq!(vm_modes(&raw, 256).1, VAL_MODE_DELTA_CONST);
     }
 
     #[test]
@@ -1645,7 +1873,7 @@ mod tests {
             let vals: Vec<f64> = (0..256).map(|i| (i as f64 * 7.0 - 300.0) / scale).collect();
             let (codec, raw) = rt_uni(&ts, &vals);
             assert_eq!(codec, CODEC_VM_DECIMAL, "scale {scale}");
-            assert!(vm_modes(&raw).1 <= VAL_MODE_DELTA2);
+            assert!(vm_modes(&raw, 256).1 <= VAL_MODE_DELTA2);
             // and the chunk is far smaller than Gorilla XOR on the same data
             assert!(raw.len() < gorilla_len(&ts, &vals));
         }
@@ -1671,7 +1899,7 @@ mod tests {
             .collect();
         let (codec, raw) = rt_uni(&ts, &vals);
         assert_eq!(codec, CODEC_VM_DECIMAL);
-        assert!(matches!(vm_modes(&raw).1, VAL_MODE_DELTA | VAL_MODE_DELTA2), "mode {}", vm_modes(&raw).1);
+        assert!(matches!(vm_modes(&raw, 256).1, VAL_MODE_DELTA | VAL_MODE_DELTA2), "mode {}", vm_modes(&raw, 256).1);
         assert!(raw.len() < gorilla_len(&ts, &vals));
 
         // Monotonic counter that resets halfway: deltas jump once, second-order stays smooth.
@@ -1710,8 +1938,8 @@ mod tests {
             rt_uni(&ts, &vals);
         }
         // All-identical bit patterns stay `Const`, including `-0.0` and NaN payloads.
-        assert_eq!(vm_modes(&rt_uni(&ts[..4], &[-0.0; 4]).1).1, VAL_MODE_CONST);
-        assert_eq!(vm_modes(&rt_uni(&ts[..4], &[staleness; 4]).1).1, VAL_MODE_CONST);
+        assert_eq!(vm_modes(&rt_uni(&ts[..4], &[-0.0; 4]).1, 4).1, VAL_MODE_CONST);
+        assert_eq!(vm_modes(&rt_uni(&ts[..4], &[staleness; 4]).1, 4).1, VAL_MODE_CONST);
         // `-0.0` has no decimal form: scaling it would silently yield `+0.0`.
         assert_eq!(try_scale_to_i64(&[-0.0]), None);
         assert_eq!(try_scale_to_i64(&[1.0, -0.0]), None);
@@ -1739,7 +1967,7 @@ mod tests {
         rt_uni(&[i64::MAX; 4], &[1.0, 2.0, 3.0, 4.0]);
         // An arithmetic progression from `i64::MIN` still uses `DeltaConst`.
         let ts = [i64::MIN, i64::MIN + 5, i64::MIN + 10];
-        assert_eq!(vm_modes(&rt_uni(&ts, &[1.0, 2.0, 3.0]).1).0, TS_MODE_DELTA_CONST);
+        assert_eq!(vm_modes(&rt_uni(&ts, &[1.0, 2.0, 3.0]).1, 3).0, TS_MODE_DELTA_CONST);
     }
 
     #[test]

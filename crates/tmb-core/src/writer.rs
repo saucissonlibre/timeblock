@@ -710,12 +710,7 @@ impl BlockBuilder {
             keys.sort_by_key(|&k| {
                 let (present, values) = &stats[&k];
                 let key = &self.keys[k as usize];
-                (
-                    *present * 2 < n,
-                    values.len(),
-                    std::cmp::Reverse(*present),
-                    key.name.as_str(),
-                )
+                (*present * 2 < n, values.len(), std::cmp::Reverse(*present), key.name.as_str())
             });
             // `local_val_id` ranks: distinct values in byte order, so the blob matches the
             // order a `BTreeMap<&str, _>` used to give.

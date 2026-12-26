@@ -274,8 +274,14 @@ pub fn samples(i: u64, n: usize, total: usize, out: &mut Vec<Sample>) {
 
     for j in 0..n as i64 {
         let ju = j as u64;
-        // Timestamp jitter: small, hash-based, ±500ms.
-        let jitter = ((noise(i, ju, 0) - 0.5) * 1_000_000_000.0) as i64;
+        // Timestamp jitter: realistic Prometheus scrape timing.
+        // Real scrapes are scheduled at fixed intervals with small network/scheduling
+        // noise (±30ms), temporally correlated — not independent random jitter.
+        // The smooth component models scheduling drift (a slow period persists);
+        // the fast component models per-scrape network noise.
+        let jitter_smooth = smooth_walk(i, ju, 500, 0.15) * 20_000_000.0; // ±20ms correlated
+        let jitter_fast = (noise(i, ju, 501) - 0.5) * 20_000_000.0; // ±10ms independent
+        let jitter = (jitter_smooth + jitter_fast) as i64;
         let ts = T0_NS + j * STEP_NS + jitter;
 
         let diurnal_val = diurnal(i, ju, samples_per_day);

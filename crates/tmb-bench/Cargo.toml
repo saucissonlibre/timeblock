@@ -12,6 +12,8 @@ tmb-core.workspace = true
 arrow.workspace = true
 parquet = { workspace = true, features = ["arrow", "zstd"] }
 object_store.workspace = true
-tokio = { workspace = true, features = ["time"] }
+tokio = { workspace = true, features = ["time", "macros", "rt-multi-thread"] }
 futures.workspace = true
 clap = { version = "4", features = ["derive"] }
+xxhash-rust.workspace = true
+zstd = { workspace = true, features = ["zdict_builder"] }

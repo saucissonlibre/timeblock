@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use arrow::array::{Array, RecordBatch};
-use arrow::datatypes::{Float64Type, TimestampNanosecondType, UInt32Type, UInt64Type};
+use arrow::datatypes::{Float64Type, TimestampMillisecondType, UInt32Type, UInt64Type};
 use object_store::memory::InMemory;
 use object_store::path::Path;
 use object_store::{ObjectStore, ObjectStoreExt};
@@ -25,7 +25,7 @@ fn desc(metric: &str, attrs: &[(AttrScope, &str, &str)]) -> SeriesDescriptor {
 
 fn samples(n: usize, seed: i64) -> Vec<Sample> {
     (0..n as i64)
-        .map(|i| Sample { timestamp_ns: T0 + i * STEP + (i * seed % 3) * 1_000_000, value: (i * seed) as f64 * 0.5 })
+        .map(|i| Sample { timestamp_ms: T0 + i * STEP + (i * seed % 3) * 1_000_000, value: (i * seed) as f64 * 0.5 })
         .collect()
 }
 
@@ -52,7 +52,7 @@ fn rows(batches: &[RecordBatch]) -> Vec<(String, u64, i64, u64)> {
     let mut out = Vec::new();
     for b in batches {
         let h = b.column_by_name("series_hash").unwrap().as_primitive::<UInt64Type>();
-        let t = b.column_by_name("timestamp_ns").unwrap().as_primitive::<TimestampNanosecondType>();
+        let t = b.column_by_name("timestamp_ms").unwrap().as_primitive::<TimestampMillisecondType>();
         let v = b.column_by_name("value").unwrap().as_primitive::<Float64Type>();
         for i in 0..b.num_rows() {
             out.push((dict_str(b, "metric_name", i).unwrap(), h.value(i), t.value(i), v.value(i).to_bits()));
@@ -65,7 +65,7 @@ fn expected(input: &[(SeriesDescriptor, Vec<Sample>)]) -> Vec<(String, u64, i64,
     let mut v: Vec<_> = input
         .iter()
         .flat_map(|(d, s)| {
-            s.iter().map(move |x| (d.metric_name.clone(), d.series_hash(), x.timestamp_ns, x.value.to_bits()))
+            s.iter().map(move |x| (d.metric_name.clone(), d.series_hash(), x.timestamp_ms, x.value.to_bits()))
         })
         .collect();
     v.sort();
@@ -539,7 +539,7 @@ async fn selective_query_io_budget() {
             attrs,
         };
         let smp: Vec<Sample> =
-            (0..60).map(|i| Sample { timestamp_ns: T0 + i * STEP, value: (rnd(1000) as f64) / 7.0 }).collect();
+            (0..60).map(|i| Sample { timestamp_ms: T0 + i * STEP, value: (rnd(1000) as f64) / 7.0 }).collect();
         b.add(&d, &smp).unwrap();
     }
     let (store, path, bytes) = store_block(b).await;
@@ -834,7 +834,7 @@ fn rebuild_with_tampered_page(bytes: &[u8], page: usize, meta: bool) -> Vec<u8> 
 /// Rollups round-trip bit-for-bit (including NaN and -0.0), and a normal scan reads 0 rollup bytes.
 #[tokio::test]
 async fn chunk_dir_rollups_round_trip_and_zero_rollup_bytes_on_scan() {
-    let s = |ts: i64, v: f64| Sample { timestamp_ns: ts, value: v };
+    let s = |ts: i64, v: f64| Sample { timestamp_ms: ts, value: v };
     let mut input = vec![
         (desc("aaa_nan", &[]), vec![s(T0, f64::NAN), s(T0 + STEP, f64::NAN)]),
         (desc("aab_neg_zero", &[]), vec![s(T0, -0.0)]),
@@ -967,8 +967,8 @@ fn hist_samples(n: usize, seed: i64, shared_bounds: Option<Vec<f64>>) -> Vec<His
             let counts: Vec<u64> =
                 (0..=bounds.len()).map(|k| ((i + k as i64 * seed).rem_euclid(9) + 1) as u64).collect();
             HistogramSample {
-                start_timestamp_ns: T0 - (i % 3) * 1_000_000,
-                timestamp_ns: T0 + i * STEP + (i * seed % 5) * 1_000_000,
+                start_timestamp_ms: T0 - (i % 3) * 1_000_000,
+                timestamp_ms: T0 + i * STEP + (i * seed % 5) * 1_000_000,
                 count: counts.iter().sum(),
                 sum: (i % 4 != 0).then_some(i as f64 * seed as f64 * 1.5),
                 min: (i % 2 == 0).then_some(-(i as f64)),
@@ -993,8 +993,8 @@ fn exp_samples(n: usize, seed: i64) -> Vec<ExpHistogramSample> {
             let pos_len = (i % 5) as usize + 1;
             let neg_len = (i % 3) as usize;
             with_total(ExpHistogramSample {
-                start_timestamp_ns: T0 - (i % 2) * 1_000_000,
-                timestamp_ns: T0 + i * STEP + (i * seed % 5) * 1_000_000,
+                start_timestamp_ms: T0 - (i % 2) * 1_000_000,
+                timestamp_ms: T0 + i * STEP + (i * seed % 5) * 1_000_000,
                 count: 0,
                 sum: (i % 5 != 0).then_some(i as f64 * seed as f64),
                 min: (i % 2 == 0).then_some(0.5),
@@ -1022,8 +1022,8 @@ fn hist_rows(batches: &[RecordBatch]) -> Vec<HistRow> {
     let mut out = Vec::new();
     for b in batches {
         let h = b.column_by_name("series_hash").unwrap().as_primitive::<UInt64Type>();
-        let t = b.column_by_name("timestamp_ns").unwrap().as_primitive::<TimestampNanosecondType>();
-        let st = b.column_by_name("start_timestamp_ns").unwrap().as_primitive::<TimestampNanosecondType>();
+        let t = b.column_by_name("timestamp_ms").unwrap().as_primitive::<TimestampMillisecondType>();
+        let st = b.column_by_name("start_timestamp_ms").unwrap().as_primitive::<TimestampMillisecondType>();
         let c = b.column_by_name("hist_count").unwrap().as_primitive::<UInt64Type>();
         let s = b.column_by_name("hist_sum").unwrap().as_primitive::<Float64Type>();
         let mn = b.column_by_name("hist_min").unwrap().as_primitive::<Float64Type>();
@@ -1056,8 +1056,8 @@ fn expected_hist(input: &[(&str, &[HistogramSample])], hash: u64) -> Vec<HistRow
                 (
                     name.to_string(),
                     hash,
-                    s.timestamp_ns,
-                    s.start_timestamp_ns,
+                    s.timestamp_ms,
+                    s.start_timestamp_ms,
                     s.count,
                     s.sum,
                     s.min,
@@ -1158,8 +1158,8 @@ async fn exp_histogram_round_trip() {
             (
                 "lat".into(),
                 hash,
-                s.timestamp_ns,
-                s.start_timestamp_ns,
+                s.timestamp_ms,
+                s.start_timestamp_ms,
                 s.count,
                 s.sum,
                 s.min,
@@ -1174,8 +1174,8 @@ async fn exp_histogram_round_trip() {
     let mut got: Vec<ExpRow> = Vec::new();
     for b in &batches {
         let h = b.column_by_name("series_hash").unwrap().as_primitive::<UInt64Type>();
-        let t = b.column_by_name("timestamp_ns").unwrap().as_primitive::<TimestampNanosecondType>();
-        let st = b.column_by_name("start_timestamp_ns").unwrap().as_primitive::<TimestampNanosecondType>();
+        let t = b.column_by_name("timestamp_ms").unwrap().as_primitive::<TimestampMillisecondType>();
+        let st = b.column_by_name("start_timestamp_ms").unwrap().as_primitive::<TimestampMillisecondType>();
         let c = b.column_by_name("hist_count").unwrap().as_primitive::<UInt64Type>();
         let s = b.column_by_name("hist_sum").unwrap().as_primitive::<Float64Type>();
         let mn = b.column_by_name("hist_min").unwrap().as_primitive::<Float64Type>();
@@ -1256,8 +1256,8 @@ async fn mixed_block_rows_and_default_scan() {
             "metric_kind",
             "temporality",
             "series_hash",
-            "timestamp_ns",
-            "start_timestamp_ns",
+            "timestamp_ms",
+            "start_timestamp_ms",
             "hist_count",
             "hist_sum",
             "hist_min",
@@ -1378,7 +1378,7 @@ fn golden_builder() -> BlockBuilder {
             let mk = |n: usize, seed: u64| -> Vec<Sample> {
                 (0..n as i64)
                     .map(|k| Sample {
-                        timestamp_ns: T0 + (k * 7 % 130) * STEP + (seed as i64 % 3),
+                        timestamp_ms: T0 + (k * 7 % 130) * STEP + (seed as i64 % 3),
                         value: (k as f64 * 0.25 + seed as f64).max(0.0) * if k % 11 == 0 { -0.0 } else { 1.0 },
                     })
                     .collect()
@@ -1402,8 +1402,8 @@ fn golden_builder() -> BlockBuilder {
     };
     let hs: Vec<HistogramSample> = (0..300)
         .map(|i| HistogramSample {
-            start_timestamp_ns: T0 + (i as i64 - 1) * STEP,
-            timestamp_ns: T0 + i as i64 * STEP,
+            start_timestamp_ms: T0 + (i as i64 - 1) * STEP,
+            timestamp_ms: T0 + i as i64 * STEP,
             count: 3,
             sum: Some(i as f64),
             min: (i % 2 == 0).then_some(-1.0),
@@ -1417,8 +1417,8 @@ fn golden_builder() -> BlockBuilder {
     let ed = SeriesDescriptor { metric_name: "exphist".into(), kind: MetricKind::ExponentialHistogram, ..hd.clone() };
     let es: Vec<ExpHistogramSample> = (0..260)
         .map(|i| ExpHistogramSample {
-            start_timestamp_ns: 0,
-            timestamp_ns: T0 + i as i64 * STEP,
+            start_timestamp_ms: 0,
+            timestamp_ms: T0 + i as i64 * STEP,
             count: 5,
             sum: Some(2.0),
             min: None,
@@ -1464,8 +1464,8 @@ async fn finish_to_writer_matches_finish() {
 async fn repeated_out_of_order_add_merges_one_series() {
     let d = desc("m", &[(AttrScope::Resource, "host", "h1")]);
     let (a, c): (Vec<Sample>, Vec<Sample>) = (
-        (0..60).map(|i| Sample { timestamp_ns: T0 + i * 4 * STEP, value: i as f64 }).collect(),
-        (0..60).map(|i| Sample { timestamp_ns: T0 + (i * 4 + 2) * STEP, value: 100.0 + i as f64 }).collect(),
+        (0..60).map(|i| Sample { timestamp_ms: T0 + i * 4 * STEP, value: i as f64 }).collect(),
+        (0..60).map(|i| Sample { timestamp_ms: T0 + (i * 4 + 2) * STEP, value: 100.0 + i as f64 }).collect(),
     );
     let mut b = BlockBuilder::new().with_max_samples_per_chunk(64);
     b.add(&d, &a).unwrap();

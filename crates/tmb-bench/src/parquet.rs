@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 
 use arrow::array::{
-    ArrayRef, DictionaryArray, Float64Array, RecordBatch, StringArray, TimestampNanosecondArray, UInt32Array,
+    ArrayRef, DictionaryArray, Float64Array, RecordBatch, StringArray, TimestampMillisecondArray, UInt32Array,
     UInt64Array, UInt8Array,
 };
 use arrow::datatypes::{Schema, SchemaRef, UInt32Type};
@@ -59,8 +59,8 @@ pub fn write_parquet(cfg: &generator::Config, path: &std::path::Path) -> Result<
         .set_max_row_group_row_count(Some(ROW_GROUP_ROWS))
         .set_statistics_enabled(EnabledStatistics::Page)
         .set_dictionary_enabled(true)
-        .set_column_dictionary_enabled(ColumnPath::from("timestamp_ns"), false)
-        .set_column_encoding(ColumnPath::from("timestamp_ns"), Encoding::DELTA_BINARY_PACKED)
+        .set_column_dictionary_enabled(ColumnPath::from("timestamp_ms"), false)
+        .set_column_encoding(ColumnPath::from("timestamp_ms"), Encoding::DELTA_BINARY_PACKED)
         .set_column_dictionary_enabled(ColumnPath::from("value"), false)
         .set_column_encoding(ColumnPath::from("value"), Encoding::BYTE_STREAM_SPLIT)
         .build();
@@ -124,7 +124,7 @@ fn write_batch(
         kind.push(0); // Gauge
         temporality.push(0); // Unspecified
         hash.push(r.hash);
-        ts.push(r.sample.timestamp_ns);
+        ts.push(r.sample.timestamp_ms);
         val.push(r.sample.value);
         for c in cols.iter_mut() {
             c.push(None);
@@ -140,7 +140,7 @@ fn write_batch(
         Arc::new(UInt8Array::from(kind)),
         Arc::new(UInt8Array::from(temporality)),
         Arc::new(UInt64Array::from(hash)),
-        Arc::new(TimestampNanosecondArray::from(ts)),
+        Arc::new(TimestampMillisecondArray::from(ts)),
         Arc::new(Float64Array::from(val)),
     ];
     for (c, d) in cols.iter().zip(dict_arrays) {

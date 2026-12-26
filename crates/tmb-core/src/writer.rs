@@ -374,7 +374,7 @@ impl BlockBuilder {
         }
         samples.extend_from_slice(more);
         // Stable, matching the single sort this used to do over every accumulated sample.
-        samples.sort_by_key(|s| s.timestamp_ns);
+        samples.sort_by_key(|s| s.timestamp_ms);
         let cap = self.max_samples_per_chunk;
         let n_chunks = samples.len().div_ceil(cap) as u32;
         let chunk_off = self.chunks.len() as u32;
@@ -394,7 +394,7 @@ impl BlockBuilder {
         let mut vals = std::mem::take(&mut self.tmp_vals);
         ts.clear();
         vals.clear();
-        ts.extend(chunk.iter().map(|s| s.timestamp_ns));
+        ts.extend(chunk.iter().map(|s| s.timestamp_ms));
         vals.extend(chunk.iter().map(|s| s.value));
 
         let mut comp = self.compressor.take();
@@ -449,7 +449,7 @@ impl BlockBuilder {
                 CODEC_VM_DECIMAL => decode_vm_decimal(&raw, n)?,
                 c => return Err(TmbError::Corrupt(format!("unexpected univariate codec {c:#x}"))),
             };
-            out.extend(ts.into_iter().zip(vals).map(|(timestamp_ns, value)| Sample { timestamp_ns, value }));
+            out.extend(ts.into_iter().zip(vals).map(|(timestamp_ms, value)| Sample { timestamp_ms, value }));
         }
         Ok(())
     }
@@ -468,8 +468,8 @@ impl BlockBuilder {
         // were sorted and encoded on `add`.
         for s in &mut self.series {
             match &mut s.payload {
-                Payload::Hist(v) => v.sort_by_key(|x| x.timestamp_ns),
-                Payload::Exp(v) => v.sort_by_key(|x| x.timestamp_ns),
+                Payload::Hist(v) => v.sort_by_key(|x| x.timestamp_ms),
+                Payload::Exp(v) => v.sort_by_key(|x| x.timestamp_ms),
                 Payload::Uni => {}
             }
         }
@@ -763,8 +763,8 @@ fn ts_range(rec: &SeriesRec, chunks: &[ChunkStub]) -> (i64, i64) {
             let (off, n) = (rec.chunk_off as usize, rec.n_chunks as usize);
             (chunks[off].min_ts, chunks[off + n - 1].max_ts)
         }
-        Payload::Hist(v) => (v[0].timestamp_ns, v[v.len() - 1].timestamp_ns),
-        Payload::Exp(v) => (v[0].timestamp_ns, v[v.len() - 1].timestamp_ns),
+        Payload::Hist(v) => (v[0].timestamp_ms, v[v.len() - 1].timestamp_ms),
+        Payload::Exp(v) => (v[0].timestamp_ms, v[v.len() - 1].timestamp_ms),
     }
 }
 
@@ -791,8 +791,8 @@ enum ChunkRef<'a> {
 fn write_chunk(out: &mut Vec<u8>, series_id: u32, chunk: ChunkRef<'_>) -> Result<ChunkDirEntry> {
     match chunk {
         ChunkRef::Hist(chunk) => {
-            let ts: Vec<i64> = chunk.iter().map(|s| s.timestamp_ns).collect();
-            let start_ts: Vec<i64> = chunk.iter().map(|s| s.start_timestamp_ns).collect();
+            let ts: Vec<i64> = chunk.iter().map(|s| s.timestamp_ms).collect();
+            let start_ts: Vec<i64> = chunk.iter().map(|s| s.start_timestamp_ms).collect();
             let counts: Vec<u64> = chunk.iter().map(|s| s.count).collect();
             let sum: Vec<Option<f64>> = chunk.iter().map(|s| s.sum).collect();
             let min: Vec<Option<f64>> = chunk.iter().map(|s| s.min).collect();
@@ -821,8 +821,8 @@ fn write_chunk(out: &mut Vec<u8>, series_id: u32, chunk: ChunkRef<'_>) -> Result
             Ok(entry)
         }
         ChunkRef::Exp(chunk) => {
-            let ts: Vec<i64> = chunk.iter().map(|s| s.timestamp_ns).collect();
-            let start_ts: Vec<i64> = chunk.iter().map(|s| s.start_timestamp_ns).collect();
+            let ts: Vec<i64> = chunk.iter().map(|s| s.timestamp_ms).collect();
+            let start_ts: Vec<i64> = chunk.iter().map(|s| s.start_timestamp_ms).collect();
             let counts: Vec<u64> = chunk.iter().map(|s| s.count).collect();
             let zero_counts: Vec<u64> = chunk.iter().map(|s| s.zero_count).collect();
             let zero_thresholds: Vec<f64> = chunk.iter().map(|s| s.zero_threshold).collect();
@@ -897,7 +897,7 @@ mod tests {
     }
 
     fn one(ts: i64, value: f64) -> [Sample; 1] {
-        [Sample { timestamp_ns: ts, value }]
+        [Sample { timestamp_ms: ts, value }]
     }
 
     /// A `series_hash` collision must walk the chain and compare `(metric, attrs)`, never merge
@@ -924,7 +924,7 @@ mod tests {
         let mut got = Vec::new();
         let s0 = &b.series[0];
         b.decode_chunks(s0.chunk_off as usize..(s0.chunk_off + s0.n_chunks) as usize, &mut got).unwrap();
-        assert_eq!(got.iter().map(|s| (s.timestamp_ns, s.value)).collect::<Vec<_>>(), vec![(1, 1.0), (2, 3.0)]);
+        assert_eq!(got.iter().map(|s| (s.timestamp_ms, s.value)).collect::<Vec<_>>(), vec![(1, 1.0), (2, 3.0)]);
 
         // Same hash bucket, different attributes: a third series, not a bad merge.
         let d = desc("m", [("host", "d")]);

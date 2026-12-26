@@ -79,7 +79,7 @@ fn sign_extend(v: u64, bits: u32) -> i128 {
     (((v << shift) as i64) >> shift) as i128
 }
 
-/// Nanosecond-aware delta-of-delta timestamp encoding.
+/// Millisecond-aware delta-of-delta timestamp encoding.
 pub fn encode_timestamps(ts: &[i64]) -> Vec<u8> {
     let mut w = BitWriter::default();
     let Some(&first) = ts.first() else {

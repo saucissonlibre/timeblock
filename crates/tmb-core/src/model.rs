@@ -111,7 +111,7 @@ pub struct SeriesDescriptor {
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Sample {
-    pub timestamp_ns: i64,
+    pub timestamp_ms: i64,
     pub value: f64,
 }
 
@@ -123,8 +123,8 @@ pub const EXP_SCALE_MAX: i32 = 20;
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct HistogramSample {
     /// Observation-window start (`0` if unset).
-    pub start_timestamp_ns: i64,
-    pub timestamp_ns: i64,
+    pub start_timestamp_ms: i64,
+    pub timestamp_ms: i64,
     /// Total observations; must equal the sum of `bucket_counts`.
     pub count: u64,
     pub sum: Option<f64>,
@@ -150,8 +150,8 @@ pub struct ExpBuckets {
 /// One native exponential histogram datapoint.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct ExpHistogramSample {
-    pub start_timestamp_ns: i64,
-    pub timestamp_ns: i64,
+    pub start_timestamp_ms: i64,
+    pub timestamp_ms: i64,
     pub count: u64,
     pub sum: Option<f64>,
     pub min: Option<f64>,

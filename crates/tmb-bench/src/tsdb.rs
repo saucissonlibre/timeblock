@@ -52,7 +52,7 @@ pub fn model_tsdb_block(cfg: &k8s_generator::K8sConfig) -> TsdbStats {
             ts_buf.clear();
             val_buf.clear();
             for s in chunk {
-                ts_buf.push(s.timestamp_ns / 1_000_000); // Prometheus uses milliseconds
+                ts_buf.push(s.timestamp_ms);
                 val_buf.push(s.value);
             }
             let ts_enc = encode_timestamps(&ts_buf);

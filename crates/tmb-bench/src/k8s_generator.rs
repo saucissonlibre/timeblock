@@ -15,8 +15,11 @@ use std::collections::BTreeMap;
 
 use tmb_core::{AttrKey, AttrScope, MetricKind, Sample, SeriesDescriptor, Temporality};
 
-pub const STEP_NS: i64 = 15_000_000_000;
-pub const T0_NS: i64 = 1_767_225_600_000_000_000;
+/// Scrape interval in milliseconds (15s). Prometheus/Cortex/Mimir convention.
+/// The .tmb format is unit-agnostic (stores i64); ms is the right choice for metrics.
+pub const STEP_MS: i64 = 15_000;
+/// Base timestamp in milliseconds (2026-01-01T00:00:00Z).
+pub const T0_MS: i64 = 1_767_225_600_000;
 pub const SAMPLES_PER_HOUR: usize = 240;
 
 const CLUSTERS: u64 = 3;
@@ -274,15 +277,15 @@ pub fn samples(i: u64, n: usize, total: usize, out: &mut Vec<Sample>) {
 
     for j in 0..n as i64 {
         let ju = j as u64;
-        // Timestamp jitter: realistic Prometheus scrape timing.
+        // Timestamp jitter: realistic Prometheus scrape timing (milliseconds).
         // Real scrapes are scheduled at fixed intervals with small network/scheduling
         // noise (±30ms), temporally correlated — not independent random jitter.
         // The smooth component models scheduling drift (a slow period persists);
         // the fast component models per-scrape network noise.
-        let jitter_smooth = smooth_walk(i, ju, 500, 0.15) * 20_000_000.0; // ±20ms correlated
-        let jitter_fast = (noise(i, ju, 501) - 0.5) * 20_000_000.0; // ±10ms independent
+        let jitter_smooth = smooth_walk(i, ju, 500, 0.15) * 20.0; // ±20ms correlated
+        let jitter_fast = (noise(i, ju, 501) - 0.5) * 20.0; // ±10ms independent
         let jitter = (jitter_smooth + jitter_fast) as i64;
-        let ts = T0_NS + j * STEP_NS + jitter;
+        let ts = T0_MS + j * STEP_MS + jitter;
 
         let diurnal_val = diurnal(i, ju, samples_per_day);
         let walk_val = smooth_walk(i, ju, 300, 0.1); // 10% mean reversion per step
@@ -418,6 +421,6 @@ pub fn samples(i: u64, n: usize, total: usize, out: &mut Vec<Sample>) {
                 _ => round_to(base, 2), // Feature latency ms: 2 decimals
             },
         };
-        out.push(Sample { timestamp_ns: ts, value });
+        out.push(Sample { timestamp_ms: ts, value });
     }
 }

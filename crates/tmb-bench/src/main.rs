@@ -7,6 +7,7 @@
 //! ```
 
 mod cortex_parquet;
+mod dict_spike;
 mod generator;
 mod k8s_generator;
 mod parquet;
@@ -55,9 +56,17 @@ enum Command {
         #[arg(long, default_value_t = 240)]
         samples: usize,
     },
+    /// Spike: measure zstd dictionary benefit for chunk compression.
+    /// Compares per-chunk vs dictionary vs cross-chunk compression strategies.
+    Dict {
+        #[arg(long, default_value_t = 50_000)]
+        series: usize,
+        #[arg(long, default_value_t = 240)]
+        samples: usize,
+    },
 }
 
-fn fmt_bytes(n: u64) -> String {
+pub(crate) fn fmt_bytes(n: u64) -> String {
     if n >= 1_000_000_000 {
         format!("{:.2} GB", n as f64 / 1e9)
     } else if n >= 1_000_000 {
@@ -330,5 +339,6 @@ async fn main() {
         Command::Size { series, samples } => cmd_size(series, samples).await,
         Command::Scan { series, samples } => cmd_scan(series, samples).await,
         Command::K8s { series, samples } => cmd_k8s(series, samples).await,
+        Command::Dict { series, samples } => dict_spike::cmd_dict(series, samples),
     }
 }

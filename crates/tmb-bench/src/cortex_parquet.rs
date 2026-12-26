@@ -225,8 +225,7 @@ pub fn write_chunks_file(cfg: &K8sConfig, path: &std::path::Path) -> Result<u64,
             ts_buf.clear();
             val_buf.clear();
             for s in &samples[start..end] {
-                // Prometheus uses millisecond timestamps.
-                ts_buf.push(s.timestamp_ns / 1_000_000);
+                ts_buf.push(s.timestamp_ms);
                 val_buf.push(s.value);
             }
             let ts_enc = encode_timestamps(&ts_buf);

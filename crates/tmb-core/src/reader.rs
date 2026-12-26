@@ -8,7 +8,7 @@ use rayon::prelude::*;
 
 use arrow::array::{
     new_empty_array, ArrayRef, DictionaryArray, Float64Array, ListArray, RecordBatch, RecordBatchOptions, StringArray,
-    TimestampNanosecondArray, UInt32Array, UInt64Array, UInt8Array,
+    TimestampMillisecondArray, UInt32Array, UInt64Array, UInt8Array,
 };
 use arrow::datatypes::{DataType, Field, Schema, SchemaRef, TimeUnit, UInt32Type};
 use bytes::Bytes;
@@ -101,7 +101,7 @@ pub struct ScanQuery {
     pub include_series_hash: bool,
     pub include_timestamp: bool,
     pub include_value: bool,
-    /// Shared histogram columns (`start_timestamp_ns`, `hist_count/sum/min/max`).
+    /// Shared histogram columns (`start_timestamp_ms`, `hist_count/sum/min/max`).
     pub include_hist_shared: bool,
     /// Explicit histogram columns (`hist_bounds`, `hist_bucket_counts`).
     pub include_explicit: bool,
@@ -135,10 +135,10 @@ impl Default for ScanQuery {
 }
 
 pub const CORE_COLUMNS: [&str; 6] =
-    ["metric_name", "metric_kind", "temporality", "series_hash", "timestamp_ns", "value"];
+    ["metric_name", "metric_kind", "temporality", "series_hash", "timestamp_ms", "value"];
 
 /// Shared histogram columns (present whenever the block holds any histogram metric).
-pub const HIST_SHARED_COLUMNS: [&str; 5] = ["start_timestamp_ns", "hist_count", "hist_sum", "hist_min", "hist_max"];
+pub const HIST_SHARED_COLUMNS: [&str; 5] = ["start_timestamp_ms", "hist_count", "hist_sum", "hist_min", "hist_max"];
 /// Explicit-bucket histogram columns (present whenever the block holds `MetricKind::Histogram`).
 pub const HIST_EXPLICIT_COLUMNS: [&str; 2] = ["hist_bounds", "hist_bucket_counts"];
 /// Exponential histogram columns (present whenever the block holds
@@ -173,7 +173,7 @@ pub(crate) fn core_field_dyn(i: usize, value_nullable: bool) -> Field {
         0 => dict_type(),
         1 | 2 => DataType::UInt8,
         3 => DataType::UInt64,
-        4 => DataType::Timestamp(TimeUnit::Nanosecond, None),
+        4 => DataType::Timestamp(TimeUnit::Millisecond, None),
         _ => DataType::Float64,
     };
     Field::new(CORE_COLUMNS[i], dt, i == 5 && value_nullable)
@@ -182,7 +182,7 @@ pub(crate) fn core_field_dyn(i: usize, value_nullable: bool) -> Field {
 /// Field for histogram column `name`.
 pub fn hist_field(name: &str) -> Field {
     let (dt, nullable) = match name {
-        "start_timestamp_ns" => (DataType::Timestamp(TimeUnit::Nanosecond, None), true),
+        "start_timestamp_ms" => (DataType::Timestamp(TimeUnit::Millisecond, None), true),
         "hist_count" | "exp_zero_count" => (DataType::UInt64, true),
         "hist_sum" | "hist_min" | "hist_max" | "exp_zero_threshold" => (DataType::Float64, true),
         "hist_bounds" => (list_type(DataType::Float64), true),
@@ -1109,7 +1109,7 @@ impl BlockReader {
         Ok(out)
     }
 
-    /// Execute a scan, returning batches sorted by `(metric_id, series_id, timestamp_ns)`.
+    /// Execute a scan, returning batches sorted by `(metric_id, series_id, timestamp_ms)`.
     pub async fn scan(&self, q: &ScanQuery) -> Result<Vec<RecordBatch>> {
         let plan = self.plan_scan(q).await?;
         self.execute_plan_slice(&plan, 0..plan.chunk_count(), q.limit).await
@@ -1253,13 +1253,13 @@ impl BatchCtx<'_> {
             cols.push(Arc::new(UInt64Array::from_iter_values(rows.pos.iter().map(|&p| self.plan.hashes[p as usize]))));
         }
         if q.include_timestamp {
-            cols.push(Arc::new(TimestampNanosecondArray::from(rows.ts)));
+            cols.push(Arc::new(TimestampMillisecondArray::from(rows.ts)));
         }
         if q.include_value {
             cols.push(Arc::new(Float64Array::from(rows.vals)));
         }
         if q.wants_histograms() {
-            cols.push(Arc::new(TimestampNanosecondArray::from(rows.start_ts)));
+            cols.push(Arc::new(TimestampMillisecondArray::from(rows.start_ts)));
             cols.push(Arc::new(UInt64Array::from(rows.count)));
             cols.push(Arc::new(Float64Array::from(rows.sum)));
             cols.push(Arc::new(Float64Array::from(rows.min)));

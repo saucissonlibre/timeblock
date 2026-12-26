@@ -4,8 +4,8 @@ use std::collections::BTreeMap;
 
 use tmb_core::{AttrKey, AttrScope, MetricKind, Sample, SeriesDescriptor, Temporality};
 
-pub const STEP_NS: i64 = 15_000_000_000;
-pub const T0_NS: i64 = 1_767_225_600_000_000_000;
+pub const STEP_MS: i64 = 15_000_000_000;
+pub const T0_MS: i64 = 1_767_225_600_000_000_000;
 
 const METRICS: [&str; 8] = [
     "container_cpu_usage_seconds",
@@ -62,6 +62,6 @@ pub fn samples(i: u64, n: usize, out: &mut Vec<Sample>) {
     for j in 0..n as i64 {
         let jitter =
             (i.wrapping_mul(2_654_435_761).wrapping_add((j as u64).wrapping_mul(40_503)) % 1_000) as i64 * 1_000_000;
-        out.push(Sample { timestamp_ns: T0_NS + j * STEP_NS + jitter, value: i as f64 * 0.5 + j as f64 * 0.25 });
+        out.push(Sample { timestamp_ms: T0_MS + j * STEP_MS + jitter, value: i as f64 * 0.5 + j as f64 * 0.25 });
     }
 }

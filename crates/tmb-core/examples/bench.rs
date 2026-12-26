@@ -74,7 +74,7 @@ fn samples(n: usize, series: u64) -> Vec<Sample> {
             let jitter = (series.wrapping_mul(2_654_435_761).wrapping_add((i as u64).wrapping_mul(40_503)) % 1_000)
                 as i64
                 * 1_000_000;
-            Sample { timestamp_ns: T0 + i * STEP + jitter, value: series as f64 * 0.5 + i as f64 * 0.25 }
+            Sample { timestamp_ms: T0 + i * STEP + jitter, value: series as f64 * 0.5 + i as f64 * 0.25 }
         })
         .collect()
 }

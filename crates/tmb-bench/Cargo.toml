@@ -16,3 +16,4 @@ tokio = { workspace = true, features = ["time", "macros", "rt-multi-thread"] }
 futures.workspace = true
 clap = { version = "4", features = ["derive"] }
 xxhash-rust.workspace = true
+zstd = { workspace = true, features = ["zdict_builder"] }
